@@ -33,6 +33,7 @@ pub const DEFAULT_MEM_BUDGET: usize = 32 * 1024;
 /// TODO: make configurable via PRAGMA
 #[cfg(not(debug_assertions))]
 pub const DEFAULT_MEM_BUDGET: usize = 64 * 1024 * 1024;
+
 const DEFAULT_BUCKETS: usize = 1024;
 /// When the in-memory table holds this many entries for each bucket, it doubles
 /// its buckets (see [HashTable::grow_buckets_if_full]).
@@ -41,6 +42,18 @@ const MAX_ENTRIES_PER_BUCKET: usize = 16;
 /// entries. The entries of a smaller table stay in the CPU caches, so a long
 /// chain costs less than the move of the entries into more buckets.
 const MIN_ENTRIES_TO_GROW: usize = DEFAULT_BUCKETS * MAX_ENTRIES_PER_BUCKET;
+/// Marks a slot that does not point to a DISTINCT value.
+const EMPTY_DISTINCT_SET_SLOT: u32 = u32::MAX;
+/// Grow a DISTINCT value set when 75 percent of its slots are in use.
+const DISTINCT_SET_FULL_PERCENT: usize = 75;
+/// Give the bitmap at most one quarter of the query memory limit.
+const COUNT_BITMAP_MEMORY_DIVISOR: usize = 4;
+/// Stop one COUNT(DISTINCT) bitmap from using more than 16 MiB.
+const MAX_COUNT_BITMAP_BYTES: usize = 16 * 1024 * 1024;
+/// Small number ranges may use a bitmap even before they have many values.
+const COUNT_BITMAP_SMALL_RANGE_BITS: u128 = 4096;
+/// A larger bitmap range must use no more than eight bits per saved value.
+const COUNT_BITMAP_MAX_BITS_PER_VALUE: u128 = 8;
 /// Minimum number of partitions for grace hash join.
 const MIN_PARTITIONS: usize = 16;
 /// Maximum number of partitions for adaptive partitioning.
@@ -64,6 +77,30 @@ fn hash_join_key<V: AsValueRef>(key_values: &[V], collations: &[CollationSeq]) -
         collation.hash_value(value.as_value_ref(), &mut hasher);
     }
     hasher.finish()
+}
+
+/// Return the integer form of a value when SQL sees it as an exact integer.
+///
+/// This lets `10` and `10.0` use the same bit in a COUNT(DISTINCT) bitmap.
+fn count_distinct_integer(value: ValueRef) -> Option<i64> {
+    match value {
+        ValueRef::Numeric(Numeric::Integer(value)) => Some(value),
+        ValueRef::Numeric(Numeric::Float(value)) => {
+            let integer = f64::from(value) as i64;
+            (Numeric::Integer(integer) == Numeric::Float(value)).then_some(integer)
+        }
+        ValueRef::Null | ValueRef::Text(_) | ValueRef::Blob(_) => None,
+    }
+}
+
+/// Normalize signed zero so 0.0 and -0.0 hash the same.
+#[inline]
+pub(crate) const fn normalized_f64_bits(f: f64) -> u64 {
+    if f == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        f.to_bits()
+    }
 }
 
 /// Check if any of the key values is NULL.
@@ -103,6 +140,29 @@ fn keys_equal_distinct(entry: &HashEntry, key: &[ValueRef], collations: &[Collat
     })
 }
 
+/// Compare two owned DISTINCT keys with SQL value and text rules.
+fn owned_distinct_keys_equal(
+    entry1: &HashEntry,
+    entry2: &HashEntry,
+    collations: &[CollationSeq],
+) -> bool {
+    let mut values1 = entry1.values();
+    let mut values2 = entry2.values();
+    let mut idx = 0;
+    loop {
+        match (values1.next(), values2.next()) {
+            (Some(v1), Some(v2)) => {
+                let collation = collations.get(idx).unwrap_or(&CollationSeq::BINARY);
+                if !collation.compare(v1, v2).is_eq() {
+                    return false;
+                }
+                idx += 1;
+            }
+            (v1, v2) => return v1.is_none() && v2.is_none(),
+        }
+    }
+}
+
 /// State machine states for hash table operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HashTableState {
@@ -119,6 +179,18 @@ enum HashTableState {
 pub(super) struct GraceProbeEntry {
     pub(super) key_values: Vec<Value>,
     pub(super) probe_rowid: i64,
+}
+
+/// Says why a hash entry exists and whether its DISTINCT value was used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum HashEntryKind {
+    /// A normal hash join entry.
+    HashJoin = 0,
+    /// A DISTINCT value that still must be sent to its aggregate.
+    DistinctWaiting = 1,
+    /// A DISTINCT value that was already sent to its aggregate.
+    DistinctSent = 2,
 }
 
 /// A single entry in a hash table bucket.
@@ -142,6 +214,8 @@ pub struct HashEntry {
     /// each row of the build side. A `Value` takes 32 bytes, and a text or a blob
     /// needs an allocation of its own.
     values: BoxedSlice<u8>,
+    /// Says whether this is a hash join entry or a DISTINCT value.
+    kind: HashEntryKind,
 }
 
 impl HashEntry {
@@ -170,11 +244,30 @@ impl HashEntry {
             hash,
             rowid,
             values: bytes.into_boxed_slice(),
+            kind: HashEntryKind::HashJoin,
         })
     }
 
     fn values(&self) -> EntryValues<'_> {
         EntryValues { rest: &self.values }
+    }
+
+    /// Build an entry for one aggregate DISTINCT value.
+    fn new_distinct<V: AsValueRef>(hash: u64, key: &[V], kind: HashEntryKind) -> Result<Self> {
+        turso_assert!(
+            kind != HashEntryKind::HashJoin,
+            "a DISTINCT entry needs a DISTINCT kind"
+        );
+        let (encoded_size, _) = entry_sizes(key, &[]);
+        let mut entry = Self::new(hash, key, &[], 0, encoded_size)?;
+        entry.kind = kind;
+        Ok(entry)
+    }
+
+    /// Estimate the memory used by one DISTINCT entry.
+    fn distinct_size_from_values<V: AsValueRef>(key: &[V]) -> usize {
+        let (encoded_size, _) = entry_sizes(key, &[]);
+        std::mem::size_of::<Self>() + encoded_size
     }
 
     /// The payload values, after the `num_keys` join key values. Empty when
@@ -190,7 +283,11 @@ impl HashEntry {
 
     /// The size of this entry for the memory budget, as [entry_sizes] returns it.
     fn size_bytes(&self) -> usize {
-        ENTRY_HEADER_SIZE + self.values().map(value_budget_size).sum::<usize>()
+        if self.kind == HashEntryKind::HashJoin {
+            ENTRY_HEADER_SIZE + self.values().map(value_budget_size).sum::<usize>()
+        } else {
+            std::mem::size_of::<Self>() + self.values.len()
+        }
     }
 
     /// The bytes of the join key values, the number of payload values, and the
@@ -220,14 +317,66 @@ impl HashEntry {
             let (_, num_payload, _) = self.split_values(num_keys);
             varint_len(num_payload as u64)
         };
-        8 + 8 // hash + rowid
+        8 + 8 + 1 // hash + rowid + entry kind
             + varint_len(num_keys as u64)
             + num_payload_size
             + self.values.len()
     }
 
+    /// Return the bytes needed by the small DISTINCT disk form.
+    fn distinct_disk_size(&self) -> usize {
+        turso_assert!(
+            split_value(&self.values).is_ok_and(|(_, _, rest)| rest.is_empty()),
+            "aggregate DISTINCT spill entries have one key and no payload"
+        );
+        8 + 1 + self.values.len()
+    }
+
+    /// Append one entry in the small DISTINCT disk form to `buf`. The caller
+    /// reserves [Self::distinct_disk_size] bytes first.
+    fn append_distinct_to(&self, buf: &mut std::vec::Vec<u8>) {
+        turso_assert!(
+            self.kind != HashEntryKind::HashJoin,
+            "a DISTINCT spill entry needs a DISTINCT kind"
+        );
+        buf.extend_from_slice(&self.hash.to_le_bytes());
+        buf.push(self.kind as u8);
+        buf.extend_from_slice(&self.values);
+    }
+
+    /// Read one entry from the small DISTINCT disk form.
+    fn read_distinct(buf: &[u8]) -> Result<(Self, usize)> {
+        if unlikely(buf.len() < 10) {
+            return Err(LimboError::Corrupt(
+                "DISTINCT spill entry is too short".to_string(),
+            ));
+        }
+        let hash = u64::from_le_bytes(buf[..8].try_into().expect("hash has eight bytes"));
+        let kind = match buf[8] {
+            1 => HashEntryKind::DistinctWaiting,
+            2 => HashEntryKind::DistinctSent,
+            value => {
+                return Err(LimboError::Corrupt(format!(
+                    "bad DISTINCT spill state {value}"
+                )))
+            }
+        };
+        let value = encoded_values(&buf[9..], 1)?;
+        let mut values = Vec::try_with_capacity_ext(value.len())?;
+        values.extend_from_slice(value);
+        Ok((
+            Self {
+                hash,
+                values: values.into_boxed_slice(),
+                rowid: 0,
+                kind,
+            },
+            9 + value.len(),
+        ))
+    }
+
     /// Appends the entry to `buf` for disk storage.
-    /// Format: [hash:8][rowid:8][num_keys:varint][keys...][num_payload:varint][payload...]
+    /// Format: [hash:8][rowid:8][kind:1][num_keys:varint][keys...][num_payload:varint][payload...]
     /// The values have the format of [append_value].
     ///
     /// The caller reserves [Self::serialized_size] bytes of `buf` first, so that
@@ -235,9 +384,10 @@ impl HashEntry {
     /// spilled bytes go into a [Buffer], and on `--cfg nightly` builds the `Vec`
     /// of `crate::alloc` has another allocator.
     fn append_to(&self, num_keys: usize, buf: &mut std::vec::Vec<u8>) {
-        let mut header = [0; 8 + 8];
+        let mut header = [0; 8 + 8 + 1];
         header[..8].copy_from_slice(&self.hash.to_le_bytes());
-        header[8..].copy_from_slice(&self.rowid.to_le_bytes());
+        header[8..16].copy_from_slice(&self.rowid.to_le_bytes());
+        header[16] = self.kind as u8;
         buf.extend_from_slice(&header);
 
         let (keys, num_payload, payload) = self.split_values(num_keys);
@@ -251,7 +401,7 @@ impl HashEntry {
     /// The table of the entry has `num_keys` join keys, and an entry with
     /// another number is corrupt.
     fn deserialize(buf: &[u8], num_keys: usize) -> Result<(Self, usize)> {
-        if unlikely(buf.len() < 16) {
+        if unlikely(buf.len() < 17) {
             return Err(LimboError::Corrupt(
                 "HashEntry: buffer too small for header".to_string(),
             ));
@@ -260,7 +410,17 @@ impl HashEntry {
         // buffer len checked above
         let hash = u64::from_le_bytes(buf[0..8].try_into().expect("expect 8 bytes"));
         let rowid = i64::from_le_bytes(buf[8..16].try_into().expect("expect 8 bytes"));
-        let mut offset = 16;
+        let kind = match buf[16] {
+            0 => HashEntryKind::HashJoin,
+            1 => HashEntryKind::DistinctWaiting,
+            2 => HashEntryKind::DistinctSent,
+            value => {
+                return Err(LimboError::Corrupt(format!(
+                    "HashEntry: bad DISTINCT state {value}"
+                )))
+            }
+        };
+        let mut offset = 17;
 
         // Read number of keys and key values
         let (stored_num_keys, varint_len) = read_varint(&buf[offset..])?;
@@ -286,6 +446,7 @@ impl HashEntry {
             hash,
             rowid,
             values: values.into_boxed_slice(),
+            kind,
         };
         Ok((entry, offset))
     }
@@ -364,8 +525,8 @@ impl<'a> Iterator for EntryValues<'a> {
     }
 }
 
-/// The size of the hash and the rowid of an entry.
-const ENTRY_HEADER_SIZE: usize = 8 + 8;
+/// The size of the hash, the rowid and the kind of an entry.
+const ENTRY_HEADER_SIZE: usize = 8 + 8 + 1;
 
 /// The number of bytes that [append_value] writes for the values of an entry, and
 /// the size of the entry for the memory budget of a hash table. The size for the
@@ -405,6 +566,16 @@ fn value_encoded_size(value: ValueRef) -> usize {
         ValueRef::Text(t) => varint_len(t.as_str().len() as u64) + t.as_str().len(),
         ValueRef::Blob(b) => varint_len(b.len() as u64) + b.len(),
     }
+}
+
+/// [append_value] for a spill buffer, which is a `std::vec::Vec` as in
+/// [HashEntry::append_to].
+fn append_value_std(value: ValueRef, buf: &mut std::vec::Vec<u8>) -> Result<()> {
+    let mut encoded = Vec::try_with_capacity_ext(value_encoded_size(value))?;
+    append_value(value, &mut encoded);
+    buf.try_reserve(encoded.len())?;
+    buf.extend_from_slice(&encoded);
+    Ok(())
 }
 
 /// Appends a value of an entry to `buf`: [type:1][len:varint (for text/blob)][data]
@@ -554,6 +725,545 @@ impl HashBucket {
     }
 }
 
+/// Stores each aggregate DISTINCT value once.
+///
+/// `slots` holds indexes into one flat `entries` list. This avoids a separate
+/// list for each hash bucket and keeps each lookup short.
+struct DistinctValueSet {
+    entries: Vec<HashEntry>,
+    slots: Vec<u32>,
+}
+
+impl DistinctValueSet {
+    /// Make an empty set with at least `min_slot_count` lookup slots.
+    fn new(min_slot_count: usize) -> Result<Self> {
+        let slot_count = min_slot_count.max(16).next_power_of_two();
+        Ok(Self {
+            entries: vec![],
+            slots: (0..slot_count)
+                .map(|_| EMPTY_DISTINCT_SET_SLOT)
+                .try_collect()?,
+        })
+    }
+
+    /// Make an empty set large enough for the given number of values.
+    fn with_expected_entries(expected_entries: usize) -> Result<Self> {
+        let min_slots = expected_entries
+            .saturating_mul(100)
+            .div_ceil(DISTINCT_SET_FULL_PERCENT);
+        Self::new(min_slots)
+    }
+
+    /// Return true when the set has no values.
+    const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Return the bytes used by lookup slots.
+    fn index_bytes(&self) -> usize {
+        self.slots.len().saturating_mul(std::mem::size_of::<u32>())
+    }
+
+    /// Estimate all memory held by this set, including unused list space.
+    fn memory_bytes(&self) -> usize {
+        self.index_bytes()
+            .saturating_add(
+                self.entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<HashEntry>()),
+            )
+            .saturating_add(
+                self.entries
+                    .iter()
+                    .map(|entry| {
+                        entry.values.len()
+                    })
+                    .sum(),
+            )
+    }
+
+    /// Return the lookup memory needed after one more value is added.
+    fn index_bytes_after_insert(&self) -> usize {
+        if self.needs_grow() {
+            self.index_bytes().saturating_mul(2)
+        } else {
+            self.index_bytes()
+        }
+    }
+
+    /// Return true when one more value would make 75 percent of slots full.
+    fn needs_grow(&self) -> bool {
+        self.entries.len().saturating_add(1).saturating_mul(100)
+            > self.slots.len().saturating_mul(DISTINCT_SET_FULL_PERCENT)
+    }
+
+    /// Find a value without copying it from the SQL register.
+    fn find(&self, hash: u64, key_refs: &[ValueRef], collations: &[CollationSeq]) -> Option<usize> {
+        let mask = self.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let entry_idx = self.slots[slot];
+            if entry_idx == EMPTY_DISTINCT_SET_SLOT {
+                return None;
+            }
+            let entry = &self.entries[entry_idx as usize];
+            if entry.hash == hash && keys_equal_distinct(entry, key_refs, collations) {
+                return Some(entry_idx as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Find a value that is already owned by a hash entry.
+    fn find_owned(&self, key: &HashEntry, collations: &[CollationSeq]) -> Option<usize> {
+        let hash = key.hash;
+        let mask = self.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let entry_idx = self.slots[slot];
+            if entry_idx == EMPTY_DISTINCT_SET_SLOT {
+                return None;
+            }
+            let entry = &self.entries[entry_idx as usize];
+            if entry.hash == hash
+                && owned_distinct_keys_equal(entry, key, collations)
+            {
+                return Some(entry_idx as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Double the lookup list and place each old value in its new slot.
+    fn grow(&mut self) -> Result<()> {
+        let new_count = self
+            .slots
+            .len()
+            .checked_mul(2)
+            .ok_or(LimboError::OutOfMemory)?;
+        let mut new_slots: Vec<u32> = (0..new_count)
+            .map(|_| EMPTY_DISTINCT_SET_SLOT)
+            .try_collect()?;
+        let mask = new_count - 1;
+        for (entry_idx, entry) in self.entries.iter().enumerate() {
+            let mut slot = entry.hash as usize & mask;
+            while new_slots[slot] != EMPTY_DISTINCT_SET_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            new_slots[slot] = u32::try_from(entry_idx).map_err(|_| LimboError::OutOfMemory)?;
+        }
+        self.slots = new_slots;
+        Ok(())
+    }
+
+    /// Add a value that the caller has already shown is new.
+    fn insert_new(&mut self, entry: HashEntry) -> Result<()> {
+        if self.needs_grow() {
+            self.grow()?;
+        }
+        let entry_idx = u32::try_from(self.entries.len()).map_err(|_| LimboError::OutOfMemory)?;
+        let mask = self.slots.len() - 1;
+        let mut slot = entry.hash as usize & mask;
+        while self.slots[slot] != EMPTY_DISTINCT_SET_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        self.entries.try_push(entry)?;
+        self.slots[slot] = entry_idx;
+        Ok(())
+    }
+
+    /// Add a value, or mark the old copy as sent when either copy was sent.
+    fn insert_or_update(&mut self, entry: HashEntry, collations: &[CollationSeq]) -> Result<()> {
+        if let Some(old_idx) = self.find_owned(&entry, collations) {
+            let old = &mut self.entries[old_idx];
+            turso_assert!(
+                old.kind != HashEntryKind::HashJoin && entry.kind != HashEntryKind::HashJoin,
+                "only DISTINCT entries can be joined"
+            );
+            if entry.kind == HashEntryKind::DistinctSent {
+                old.kind = HashEntryKind::DistinctSent;
+            }
+            return Ok(());
+        }
+        self.insert_new(entry)?;
+        Ok(())
+    }
+
+    /// Take all values and leave a new empty set with the requested size.
+    fn take_entries(&mut self, min_slots: usize) -> Result<Vec<HashEntry>> {
+        let entries = std::mem::replace(&mut self.entries, vec![]);
+        *self = Self::new(min_slots)?;
+        Ok(entries)
+    }
+}
+
+/// Tells the caller where one COUNT(DISTINCT) integer was stored.
+enum BitmapInsertResult {
+    /// The bitmap holds the value. `is_new` is false for a repeat.
+    Stored { is_new: bool },
+    /// The bitmap stopped growing, so the normal value set must hold this value.
+    UseValueSet,
+}
+
+/// Stores COUNT(DISTINCT) integers as one bit per value.
+///
+/// The bitmap stops growing when its number range is too wide or uses too much
+/// memory. Values inside the old range still use the bitmap. Other values use
+/// the normal value set, so one value cannot be in both places.
+struct CountDistinctBitmap {
+    /// Bits for all values from `first_word * 64` through the end of the list.
+    words: Vec<u64>,
+    /// The signed group of 64 integers stored in `words[0]`.
+    first_word: i64,
+    /// Smallest value that the bitmap has seen.
+    min_value: Option<i64>,
+    /// Largest value that the bitmap has seen.
+    max_value: Option<i64>,
+    /// Number of set bits.
+    value_count: u64,
+    /// True after the bitmap has stopped growing.
+    stopped_growing: bool,
+}
+
+impl CountDistinctBitmap {
+    /// Make an empty bitmap that may grow in either direction.
+    fn new() -> Self {
+        Self {
+            words: vec![],
+            first_word: 0,
+            min_value: None,
+            max_value: None,
+            value_count: 0,
+            stopped_growing: false,
+        }
+    }
+
+    /// Return the bytes held by the bitmap list.
+    fn memory_bytes(&self) -> usize {
+        self.words
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>())
+    }
+
+    /// Return the number of different integers in the bitmap.
+    const fn count(&self) -> u64 {
+        self.value_count
+    }
+
+    /// Return true when new values outside the old range must use the value set.
+    const fn stopped_growing(&self) -> bool {
+        self.stopped_growing
+    }
+
+    /// Add one integer without letting the bitmap pass `byte_limit`.
+    fn insert(&mut self, value: i64, byte_limit: usize) -> Result<BitmapInsertResult> {
+        let word = value.div_euclid(64);
+        let bit = value.rem_euclid(64) as u32;
+
+        let Some(old_min) = self.min_value else {
+            if byte_limit < std::mem::size_of::<u64>() {
+                self.stopped_growing = true;
+                return Ok(BitmapInsertResult::UseValueSet);
+            }
+            let mut words = Vec::try_with_capacity_ext(1)?;
+            words
+                .push_within_capacity(1u64 << bit)
+                .expect("one bitmap word was reserved");
+            self.words = words;
+            self.first_word = word;
+            self.min_value = Some(value);
+            self.max_value = Some(value);
+            self.value_count = 1;
+            return Ok(BitmapInsertResult::Stored { is_new: true });
+        };
+        let old_max = self
+            .max_value
+            .expect("bitmap minimum and maximum are set together");
+
+        if value >= old_min && value <= old_max {
+            let word_offset = usize::try_from(word - self.first_word)
+                .expect("observed bitmap value is inside the allocated words");
+            let mask = 1u64 << bit;
+            let inserted = self.words[word_offset] & mask == 0;
+            if inserted {
+                self.words[word_offset] |= mask;
+                self.value_count = self
+                    .value_count
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+            }
+            return Ok(BitmapInsertResult::Stored { is_new: inserted });
+        }
+
+        if self.stopped_growing {
+            return Ok(BitmapInsertResult::UseValueSet);
+        }
+
+        let new_min = old_min.min(value);
+        let new_max = old_max.max(value);
+        let range_bits = (i128::from(new_max) - i128::from(new_min) + 1) as u128;
+        let new_count = u128::from(self.value_count)
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if range_bits > COUNT_BITMAP_SMALL_RANGE_BITS
+            && range_bits > new_count.saturating_mul(COUNT_BITMAP_MAX_BITS_PER_VALUE)
+        {
+            self.stopped_growing = true;
+            return Ok(BitmapInsertResult::UseValueSet);
+        }
+
+        let old_end_word = self
+            .first_word
+            .checked_add(self.words.len() as i64 - 1)
+            .expect("bounded bitmap word range fits in i64");
+        if word < self.first_word || word > old_end_word {
+            let missing_words = if word < self.first_word {
+                usize::try_from(i128::from(self.first_word) - i128::from(word))
+                    .map_err(|_| LimboError::OutOfMemory)?
+            } else {
+                usize::try_from(i128::from(word) - i128::from(old_end_word))
+                    .map_err(|_| LimboError::OutOfMemory)?
+            };
+            let required_words = self
+                .words
+                .len()
+                .checked_add(missing_words)
+                .ok_or(LimboError::OutOfMemory)?;
+            let max_words = byte_limit / std::mem::size_of::<u64>();
+            if required_words > max_words {
+                self.stopped_growing = true;
+                return Ok(BitmapInsertResult::UseValueSet);
+            }
+            let doubled = self.words.len().saturating_mul(2);
+            let new_len = required_words.max(doubled).min(max_words);
+            let mut new_words = Vec::try_with_capacity_ext(new_len)?;
+            new_words.resize(new_len, 0);
+            if word < self.first_word {
+                let prefix = new_len - self.words.len();
+                new_words[prefix..].copy_from_slice(&self.words);
+                self.first_word = self
+                    .first_word
+                    .checked_sub(prefix as i64)
+                    .expect("bounded bitmap word range fits in i64");
+            } else {
+                new_words[..self.words.len()].copy_from_slice(&self.words);
+            }
+            self.words = new_words;
+        }
+
+        let word_offset =
+            usize::try_from(word - self.first_word).expect("grown bitmap contains the new word");
+        let mask = 1u64 << bit;
+        turso_assert!(
+            self.words[word_offset] & mask == 0,
+            "value outside the old bitmap range cannot already be set"
+        );
+        self.words[word_offset] |= mask;
+        self.min_value = Some(new_min);
+        self.max_value = Some(new_max);
+        self.value_count = u64::try_from(new_count).map_err(|_| LimboError::IntegerOverflow)?;
+        Ok(BitmapInsertResult::Stored { is_new: true })
+    }
+}
+
+/// One integer in a loaded DISTINCT spill part.
+#[derive(Clone, Copy)]
+struct IntegerSetEntry {
+    /// Hash used to find this value in the slot list.
+    hash: u64,
+    /// Integer stored by this entry.
+    value: i64,
+    /// Says whether the aggregate has already seen this value.
+    kind: HashEntryKind,
+}
+
+/// Stores integer-only spill parts without building full SQL values.
+struct IntegerValueSet {
+    entries: Vec<IntegerSetEntry>,
+    slots: Vec<u32>,
+}
+
+impl IntegerValueSet {
+    /// Make an empty integer set large enough for the expected values.
+    fn with_expected_entries(expected_entries: usize) -> Result<Self> {
+        let min_slots = expected_entries
+            .saturating_mul(100)
+            .div_ceil(DISTINCT_SET_FULL_PERCENT)
+            .max(16)
+            .next_power_of_two();
+        Ok(Self {
+            entries: vec![],
+            slots: (0..min_slots)
+                .map(|_| EMPTY_DISTINCT_SET_SLOT)
+                .try_collect()?,
+        })
+    }
+
+    /// Estimate all memory held by the entry and slot lists.
+    fn memory_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<IntegerSetEntry>())
+            .saturating_add(self.slots.len().saturating_mul(std::mem::size_of::<u32>()))
+    }
+
+    /// Return true when one more value would make 75 percent of slots full.
+    fn needs_grow(&self) -> bool {
+        self.entries.len().saturating_add(1).saturating_mul(100)
+            > self.slots.len().saturating_mul(DISTINCT_SET_FULL_PERCENT)
+    }
+
+    /// Double the slot list and place each old integer in its new slot.
+    fn grow(&mut self) -> Result<()> {
+        let new_count = self
+            .slots
+            .len()
+            .checked_mul(2)
+            .ok_or(LimboError::OutOfMemory)?;
+        let mut new_slots: Vec<u32> = (0..new_count)
+            .map(|_| EMPTY_DISTINCT_SET_SLOT)
+            .try_collect()?;
+        let mask = new_count - 1;
+        for (entry_idx, entry) in self.entries.iter().enumerate() {
+            let mut slot = entry.hash as usize & mask;
+            while new_slots[slot] != EMPTY_DISTINCT_SET_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            new_slots[slot] = u32::try_from(entry_idx).map_err(|_| LimboError::OutOfMemory)?;
+        }
+        self.slots = new_slots;
+        Ok(())
+    }
+
+    /// Add an integer, or mark the old copy as sent when either copy was sent.
+    fn insert(&mut self, entry: IntegerSetEntry) -> Result<()> {
+        let mask = self.slots.len() - 1;
+        let mut slot = entry.hash as usize & mask;
+        loop {
+            let old_idx = self.slots[slot];
+            if old_idx == EMPTY_DISTINCT_SET_SLOT {
+                break;
+            }
+            let old = &mut self.entries[old_idx as usize];
+            if old.hash == entry.hash && old.value == entry.value {
+                if entry.kind == HashEntryKind::DistinctSent {
+                    old.kind = HashEntryKind::DistinctSent;
+                }
+                return Ok(());
+            }
+            slot = (slot + 1) & mask;
+        }
+
+        if self.needs_grow() {
+            self.grow()?;
+            return self.insert(entry);
+        }
+        let entry_idx = u32::try_from(self.entries.len()).map_err(|_| LimboError::OutOfMemory)?;
+        self.entries.try_push(entry)?;
+        self.slots[slot] = entry_idx;
+        Ok(())
+    }
+
+    /// Change this small integer set into a set that can hold any SQL value.
+    fn into_value_set(self, collations: &[CollationSeq]) -> Result<DistinctValueSet> {
+        let mut values = DistinctValueSet::with_expected_entries(self.entries.len())?;
+        for entry in self.entries {
+            values.insert_or_update(
+                HashEntry::new_distinct(entry.hash, &[Value::from_i64(entry.value)], entry.kind)?,
+                collations,
+            )?;
+        }
+        Ok(values)
+    }
+}
+
+/// Holds the different values read from one DISTINCT spill part.
+enum LoadedDistinctSet {
+    /// Short-lived state used while an integer set changes into a value set.
+    Empty,
+    /// Fast form used while every value is an integer.
+    Integers(IntegerValueSet),
+    /// Form used when the part contains any other SQL value.
+    Values(DistinctValueSet),
+}
+
+impl LoadedDistinctSet {
+    /// Start with the smaller integer form and room for the expected values.
+    fn with_expected_entries(expected_entries: usize) -> Result<Self> {
+        Ok(Self::Integers(IntegerValueSet::with_expected_entries(
+            expected_entries,
+        )?))
+    }
+
+    /// Estimate all memory held by the loaded set.
+    fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Integers(set) => set.memory_bytes(),
+            Self::Values(set) => set.memory_bytes(),
+        }
+    }
+
+    /// Read one spill entry and add its value to this set.
+    fn insert_spill_entry(
+        &mut self,
+        entry_bytes: &[u8],
+        collations: &[CollationSeq],
+    ) -> Result<()> {
+        if unlikely(entry_bytes.len() < 10) {
+            return Err(LimboError::Corrupt(
+                "DISTINCT spill entry is too short".to_string(),
+            ));
+        }
+        let kind = match entry_bytes[8] {
+            1 => HashEntryKind::DistinctWaiting,
+            2 => HashEntryKind::DistinctSent,
+            value => {
+                return Err(LimboError::Corrupt(format!(
+                    "bad DISTINCT spill state {value}"
+                )))
+            }
+        };
+
+        if entry_bytes[9] == INT_HASH && matches!(self, Self::Integers(_)) {
+            if unlikely(entry_bytes.len() != 18) {
+                return Err(LimboError::Corrupt(
+                    "integer DISTINCT spill entry has a bad size".to_string(),
+                ));
+            }
+            let hash =
+                u64::from_le_bytes(entry_bytes[..8].try_into().expect("hash has eight bytes"));
+            let value = i64::from_le_bytes(
+                entry_bytes[10..18]
+                    .try_into()
+                    .expect("integer has eight bytes"),
+            );
+            let Self::Integers(set) = self else {
+                unreachable!("integer DISTINCT set was checked above")
+            };
+            return set.insert(IntegerSetEntry { hash, value, kind });
+        }
+
+        if matches!(self, Self::Integers(_)) {
+            let old = std::mem::replace(self, Self::Empty);
+            let Self::Integers(integer_set) = old else {
+                unreachable!("integer DISTINCT set was checked above")
+            };
+            *self = Self::Values(integer_set.into_value_set(collations)?);
+        }
+
+        let Self::Values(set) = self else {
+            unreachable!("DISTINCT set was changed to the value form")
+        };
+        let (entry, consumed) = HashEntry::read_distinct(entry_bytes)?;
+        turso_assert!(
+            consumed == entry_bytes.len(),
+            "expected to consume entire entry"
+        );
+        set.insert_or_update(entry, collations)
+    }
+}
+
 /// I/O state for spilled partition operations
 #[derive(Debug, AtomicEnum, Clone, Copy, PartialEq, Eq)]
 pub enum SpillIOState {
@@ -600,12 +1310,14 @@ pub struct SpilledPartition {
     state: PartitionState,
     /// I/O state for async operations
     io_state: Arc<AtomicSpillIOState>,
-    /// Read buffer for loading partition back
+    /// Buffer used while one spill part is read from disk.
     read_buffer: Arc<RwLock<Vec<u8>>>,
     /// Length of data in read buffer
     buffer_len: Arc<AtomicUsize>,
     /// Hash buckets for this partition (populated after loading)
     buckets: Vec<HashBucket>,
+    /// Different values read from an aggregate DISTINCT spill part.
+    loaded_distinct_values: Option<LoadedDistinctSet>,
     /// Current chunk being loaded (for multi-chunk reads)
     current_chunk_idx: usize,
     /// Approximate memory used by the resident buckets for this partition
@@ -628,6 +1340,7 @@ impl SpilledPartition {
             read_buffer: Arc::new(RwLock::new(vec![])),
             buffer_len: Arc::new(atomic::AtomicUsize::new(0)),
             buckets: vec![],
+            loaded_distinct_values: None,
             current_chunk_idx: 0,
             resident_mem: 0,
             matched_bits: vec![],
@@ -673,6 +1386,7 @@ impl SpilledPartition {
     fn unload(&mut self) -> usize {
         let freed = self.resident_mem;
         self.buckets.clear();
+        self.loaded_distinct_values = None;
         self.state = PartitionState::OnDisk;
         self.resident_mem = 0;
         self.current_chunk_idx = 0;
@@ -737,6 +1451,10 @@ impl SpilledPartition {
 struct PartitionBuffer {
     /// Entries in this partition
     entries: Vec<HashEntry>,
+    /// Aggregate DISTINCT entries that are already in their disk form.
+    distinct_disk_entries: std::vec::Vec<u8>,
+    /// Number of entries in `distinct_disk_entries`.
+    distinct_disk_entry_count: usize,
     /// Total memory used by entries in this partition
     mem_used: usize,
 }
@@ -745,6 +1463,8 @@ impl PartitionBuffer {
     fn new() -> Self {
         Self {
             entries: vec![],
+            distinct_disk_entries: std::vec::Vec::new(),
+            distinct_disk_entry_count: 0,
             mem_used: 0,
         }
     }
@@ -756,13 +1476,65 @@ impl PartitionBuffer {
         Ok(())
     }
 
+    /// Add one small aggregate DISTINCT entry in its final disk form.
+    fn add_distinct_disk_entry(
+        &mut self,
+        hash: u64,
+        key_refs: &[ValueRef],
+        kind: HashEntryKind,
+    ) -> Result<usize> {
+        turso_assert!(
+            key_refs.len() == 1,
+            "aggregate DISTINCT spill records have one key"
+        );
+        let entry_size = 8 + 1 + value_encoded_size(key_refs[0]);
+        let record_size = varint_len(entry_size as u64) + entry_size;
+        turso_assert!(
+            kind != HashEntryKind::HashJoin,
+            "a DISTINCT spill entry needs a DISTINCT kind"
+        );
+        let old_len = self.distinct_disk_entries.len();
+        self.distinct_disk_entries.try_reserve(record_size)?;
+        write_varint_to_vec(entry_size as u64, &mut self.distinct_disk_entries);
+        self.distinct_disk_entries
+            .extend_from_slice(&hash.to_le_bytes());
+        self.distinct_disk_entries.push(kind as u8);
+        append_value_std(key_refs[0], &mut self.distinct_disk_entries)?;
+        turso_assert!(
+            self.distinct_disk_entries.len() - old_len == record_size,
+            "DISTINCT spill record size mismatch"
+        );
+        self.distinct_disk_entry_count += 1;
+        self.mem_used += record_size;
+        Ok(record_size)
+    }
+
+    /// Return the number of normal entries and entries already in disk form.
+    fn entry_count(&self) -> usize {
+        self.entries
+            .len()
+            .saturating_add(self.distinct_disk_entry_count)
+    }
+
+    /// Remove all entries but keep their allocated memory for later use.
     fn clear(&mut self) {
         self.entries.clear();
+        self.distinct_disk_entries.clear();
+        self.distinct_disk_entry_count = 0;
         self.mem_used = 0;
     }
 
+    /// Free entry memory after a DISTINCT part is written to disk.
+    fn free_all_memory(&mut self) {
+        self.entries = vec![];
+        self.distinct_disk_entries = std::vec::Vec::new();
+        self.distinct_disk_entry_count = 0;
+        self.mem_used = 0;
+    }
+
+    /// Return true when this part has no entries in either form.
     const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.distinct_disk_entry_count == 0
     }
 }
 
@@ -928,11 +1700,14 @@ impl SpillState {
     /// Write the buffers of the given partitions to the temp file in one I/O operation,
     /// add one chunk to each partition that had entries, and clear their buffers.
     /// Calls `on_chunk` for each partition after its new chunk is added.
+    /// With `small_distinct_entries` (aggregate DISTINCT), entries use the small
+    /// DISTINCT form and the partition's saved DISTINCT records follow them.
     /// Returns the pending write and the memory that the cleared buffers used.
     fn spill(
         &mut self,
         num_keys: usize,
         partition_indices: &[usize],
+        small_distinct_entries: bool,
         mut on_chunk: impl FnMut(&SpilledPartition),
     ) -> Result<Option<(Completion, usize)>> {
         struct PartitionMeta {
@@ -953,9 +1728,13 @@ impl SpillState {
             }
 
             let mut entry_sizes = Vec::try_with_capacity_ext(partition.entries.len())?;
-            let mut partition_size = 0usize;
+            let mut partition_size = partition.distinct_disk_entries.len();
             for entry in &partition.entries {
-                let entry_size = entry.serialized_size(num_keys);
+                let entry_size = if small_distinct_entries {
+                    entry.distinct_disk_size()
+                } else {
+                    entry.serialized_size(num_keys)
+                };
                 entry_sizes
                     .push_within_capacity(entry_size)
                     .expect("entry sizes vector was preallocated");
@@ -964,7 +1743,7 @@ impl SpillState {
 
             metas.try_push(PartitionMeta {
                 idx: partition_idx,
-                num_entries: partition.entries.len(),
+                num_entries: partition.entry_count(),
                 data_size: partition_size,
                 mem_freed: partition.mem_used,
                 entry_sizes,
@@ -993,16 +1772,25 @@ impl SpillState {
                 .zip(meta.entry_sizes.iter())
             {
                 write_varint_to_vec(entry_size as u64, &mut data);
-                record_distinct_key_on_disk(
-                    &mut self.distinct_key_places[meta.idx],
-                    entry.hash,
-                    base_file_offset + data.len() as u64,
-                    entry_size,
-                );
-                entry.append_to(num_keys, &mut data);
+                if small_distinct_entries {
+                    entry.append_distinct_to(&mut data);
+                } else {
+                    record_distinct_key_on_disk(
+                        &mut self.distinct_key_places[meta.idx],
+                        entry.hash,
+                        base_file_offset + data.len() as u64,
+                        entry_size,
+                    );
+                    entry.append_to(num_keys, &mut data);
+                }
             }
+            data.extend_from_slice(&self.partition_buffers[meta.idx].distinct_disk_entries);
 
-            self.partition_buffers[meta.idx].clear();
+            if small_distinct_entries {
+                self.partition_buffers[meta.idx].free_all_memory();
+            } else {
+                self.partition_buffers[meta.idx].clear();
+            }
             total_mem_freed += meta.mem_freed;
 
             let partition = match self
@@ -1079,6 +1867,79 @@ struct GraceState {
     partition_list_idx: usize,
     /// Current load state for the active grace partition.
     load_state: GracePartitionLoadState,
+}
+
+/// Selects how one aggregate handles its DISTINCT values.
+enum AggregateDistinctMode {
+    /// Return saved values to SUM, AVG, or another aggregate.
+    ReturnValues,
+    /// Count saved values, with a bitmap for close integer values.
+    Count { bitmap: CountDistinctBitmap },
+}
+
+/// Keeps the work needed to finish one aggregate DISTINCT operation.
+struct AggregateDistinctState {
+    /// Next entry to read from the current spill part.
+    next_entry: usize,
+    /// Different values seen since the last write to spill parts.
+    current_values: DistinctValueSet,
+    /// Input rows checked against `current_values`.
+    rows_in_current_set: usize,
+    /// Write each input row at once when local repeat checks save little work.
+    write_each_row_to_parts: bool,
+    /// Number of saved values counted before an I/O wait.
+    saved_value_count: u64,
+    /// Work mode for this aggregate.
+    mode: AggregateDistinctMode,
+}
+
+impl AggregateDistinctState {
+    /// Make state for an aggregate that must receive each saved value.
+    fn for_values(initial_slots: usize) -> Result<Self> {
+        Ok(Self {
+            next_entry: 0,
+            current_values: DistinctValueSet::new(initial_slots)?,
+            rows_in_current_set: 0,
+            write_each_row_to_parts: false,
+            saved_value_count: 0,
+            mode: AggregateDistinctMode::ReturnValues,
+        })
+    }
+
+    /// Make state for COUNT(DISTINCT), including its integer bitmap.
+    fn for_count(initial_slots: usize) -> Result<Self> {
+        Ok(Self {
+            next_entry: 0,
+            current_values: DistinctValueSet::new(initial_slots)?,
+            rows_in_current_set: 0,
+            write_each_row_to_parts: false,
+            saved_value_count: 0,
+            mode: AggregateDistinctMode::Count {
+                bitmap: CountDistinctBitmap::new(),
+            },
+        })
+    }
+
+    /// Return true when this state belongs to COUNT(DISTINCT).
+    const fn is_count(&self) -> bool {
+        matches!(self.mode, AggregateDistinctMode::Count { .. })
+    }
+
+    /// Return the integer bitmap for COUNT(DISTINCT).
+    fn count_bitmap(&self) -> &CountDistinctBitmap {
+        let AggregateDistinctMode::Count { bitmap } = &self.mode else {
+            unreachable!("COUNT bitmap requested from a value DISTINCT table")
+        };
+        bitmap
+    }
+
+    /// Return the integer bitmap so a new value can be added.
+    fn count_bitmap_mut(&mut self) -> &mut CountDistinctBitmap {
+        let AggregateDistinctMode::Count { bitmap } = &mut self.mode else {
+            unreachable!("COUNT bitmap requested from a value DISTINCT table")
+        };
+        bitmap
+    }
 }
 
 impl GraceState {
@@ -1167,6 +2028,8 @@ pub struct HashTable {
     probe_spill_state: Option<ProbeSpillState>,
     /// Grace processing state machine.
     grace_state: Option<GraceState>,
+    /// State used only by aggregate DISTINCT.
+    aggregate_distinct: Option<AggregateDistinctState>,
 }
 
 crate::assert::assert_send!(HashTable);
@@ -1246,6 +2109,7 @@ impl HashTable {
             partition_count_override: config.partition_count,
             probe_spill_state: None,
             grace_state: None,
+            aggregate_distinct: None,
         })
     }
 
@@ -1276,6 +2140,15 @@ impl HashTable {
         let mut partitions = estimated_total_entries.div_ceil(target_entries_per_partition);
         partitions = partitions.clamp(MIN_PARTITIONS, MAX_PARTITIONS);
         partitions.next_power_of_two()
+    }
+
+    /// Use many spill parts for DISTINCT so each final value set stays small.
+    fn choose_distinct_partition_count(&self, entry_size: usize) -> usize {
+        if self.partition_count_override.is_some() {
+            self.choose_partition_count(entry_size)
+        } else {
+            MAX_PARTITIONS
+        }
     }
 
     /// For a given hash value, get the partition index.
@@ -1386,17 +2259,282 @@ impl HashTable {
         Ok(IOResult::Done(()))
     }
 
-    /// Insert keys into the hash table if not already present.
-    /// Returns true if inserted, false if duplicate found.
-    /// Unlike hash join inserts, DISTINCT keeps NULLs and treats NULL==NULL.
+    /// Add a key for SELECT DISTINCT.
     pub fn insert_distinct(
+        &mut self,
+        key_refs: &[ValueRef],
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<bool> {
+        turso_assert!(
+            self.aggregate_distinct.is_none(),
+            "cannot mix SELECT DISTINCT and aggregate DISTINCT"
+        );
+        self.insert_select_distinct(key_refs, metrics)
+    }
+
+    /// Add one value for SUM(DISTINCT), AVG(DISTINCT), or a similar aggregate.
+    ///
+    /// Before the first spill, a new value goes to the aggregate at once. After
+    /// a spill, values are saved in small sets. `next_saved_distinct_value`
+    /// returns them after all input rows have been read. This keeps disk reads
+    /// out of the input loop.
+    pub fn insert_aggregate_distinct(
+        &mut self,
+        key_refs: &[ValueRef],
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<bool> {
+        if self.aggregate_distinct.is_none() {
+            self.aggregate_distinct =
+                Some(AggregateDistinctState::for_values(self.initial_buckets)?);
+        }
+        turso_assert!(
+            !self
+                .aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .is_count(),
+            "value DISTINCT and COUNT DISTINCT cannot share a hash table"
+        );
+        self.insert_aggregate_distinct_value(key_refs, metrics)
+    }
+
+    /// Add one value for COUNT(DISTINCT).
+    ///
+    /// Exact integer values use a bitmap with a fixed memory limit. Other values
+    /// use the normal value set. All values are counted after the input loop.
+    pub fn insert_count_distinct(
+        &mut self,
+        key_refs: &[ValueRef],
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<bool> {
+        turso_assert!(
+            key_refs.len() == 1,
+            "COUNT(DISTINCT) has one key"
+        );
+        if self.aggregate_distinct.is_none() {
+            self.aggregate_distinct =
+                Some(AggregateDistinctState::for_count(self.initial_buckets)?);
+        }
+        turso_assert!(
+            self.aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .is_count(),
+            "value DISTINCT and COUNT DISTINCT cannot share a hash table"
+        );
+
+        if matches!(key_refs[0], ValueRef::Null) {
+            return Ok(IOResult::Done(false));
+        }
+
+        if let Some(integer) = count_distinct_integer(key_refs[0]) {
+            match self.insert_count_bitmap_integer(integer)? {
+                BitmapInsertResult::Stored { .. } => return Ok(IOResult::Done(false)),
+                BitmapInsertResult::UseValueSet => {
+                    let integer_ref = [ValueRef::from_i64(integer)];
+                    return self.insert_aggregate_distinct_value(&integer_ref, metrics);
+                }
+            }
+        }
+
+        self.insert_aggregate_distinct_value(key_refs, metrics)
+    }
+
+    /// Add one exact integer to the COUNT(DISTINCT) bitmap when it still fits.
+    fn insert_count_bitmap_integer(&mut self, value: i64) -> Result<BitmapInsertResult> {
+        let old_bitmap_bytes = self
+            .aggregate_distinct
+            .as_ref()
+            .expect("aggregate DISTINCT state exists")
+            .count_bitmap()
+            .memory_bytes();
+        turso_assert!(
+            self.mem_used >= old_bitmap_bytes,
+            "bitmap memory is part of hash table memory"
+        );
+        let other_mem = self.mem_used - old_bitmap_bytes;
+        let available = self.mem_budget.saturating_sub(other_mem);
+        let bitmap_limit = self
+            .mem_budget
+            .checked_div(COUNT_BITMAP_MEMORY_DIVISOR)
+            .unwrap_or(0)
+            .min(MAX_COUNT_BITMAP_BYTES)
+            .min(available);
+        let result = self
+            .aggregate_distinct
+            .as_mut()
+            .expect("aggregate DISTINCT state exists")
+            .count_bitmap_mut()
+            .insert(value, bitmap_limit)?;
+        let new_bitmap_bytes = self
+            .aggregate_distinct
+            .as_ref()
+            .expect("aggregate DISTINCT state exists")
+            .count_bitmap()
+            .memory_bytes();
+        self.mem_used = other_mem.saturating_add(new_bitmap_bytes);
+        if matches!(result, BitmapInsertResult::Stored { is_new: true }) {
+            self.num_entries = self.num_entries.saturating_add(1);
+        }
+        Ok(result)
+    }
+
+    /// Add one aggregate DISTINCT value to memory or a spill part.
+    fn insert_aggregate_distinct_value(
         &mut self,
         key_refs: &[ValueRef],
         mut metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<bool> {
         turso_assert!(
             self.state == HashTableState::Building || self.state == HashTableState::Spilled,
-            "Cannot insert_distinct into hash table in unexpected state",
+            "cannot add a DISTINCT key in this state",
+            { "state": format!("{:?}", self.state) }
+        );
+
+        let hash = hash_join_key(key_refs, &self.collations);
+        if self.spill_state.is_some()
+            && self
+                .aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .write_each_row_to_parts
+        {
+            return self.save_distinct_value_in_spill_part(hash, key_refs, metrics);
+        }
+        let state = self
+            .aggregate_distinct
+            .as_ref()
+            .expect("aggregate DISTINCT state exists");
+        if state
+            .current_values
+            .find(hash, key_refs, &self.collations)
+            .is_some()
+        {
+            self.aggregate_distinct
+                .as_mut()
+                .expect("aggregate DISTINCT state exists")
+                .rows_in_current_set += 1;
+            return Ok(IOResult::Done(false));
+        }
+
+        let entry_size = HashEntry::distinct_size_from_values(key_refs);
+        let index_bytes_after_insert = state.current_values.index_bytes_after_insert();
+        let would_exceed = self
+            .mem_used
+            .saturating_add(entry_size)
+            .saturating_add(index_bytes_after_insert)
+            > self.mem_budget;
+
+        if would_exceed && !state.current_values.is_empty() {
+            if self.spill_state.is_none() {
+                let state = self
+                    .aggregate_distinct
+                    .as_mut()
+                    .expect("aggregate DISTINCT state exists");
+                // Skip the local set when it removed no more than one row in four.
+                state.write_each_row_to_parts =
+                    state.current_values.entries.len().saturating_mul(4)
+                        >= state.rows_in_current_set.saturating_mul(3);
+                let partition_count = self.choose_distinct_partition_count(entry_size);
+                let partitioning = Partitioning::new(partition_count);
+                self.spill_state = Some(SpillState::new(&self.io, self.temp_store, partitioning)?);
+                self.state = HashTableState::Spilled;
+            }
+            self.move_distinct_values_to_spill_parts()?;
+        }
+
+        if self.spill_state.is_some()
+            && self
+                .mem_used
+                .saturating_add(entry_size)
+                .saturating_add(index_bytes_after_insert)
+                > self.mem_budget
+        {
+            if let Some(completion) = self.spill_all_parts(metrics.as_deref_mut())? {
+                if !completion.succeeded() {
+                    return Ok(IOResult::IO(IOCompletions(completion)));
+                }
+            }
+        }
+
+        if self.spill_state.is_some()
+            && self
+                .aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .write_each_row_to_parts
+        {
+            return self.save_distinct_value_in_spill_part(hash, key_refs, metrics);
+        }
+
+        let sent_now = self.spill_state.is_none()
+            && !self
+                .aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .is_count();
+        let kind = if sent_now {
+            HashEntryKind::DistinctSent
+        } else {
+            HashEntryKind::DistinctWaiting
+        };
+        let entry = HashEntry::new_distinct(hash, key_refs, kind)?;
+        self.aggregate_distinct
+            .as_mut()
+            .expect("aggregate DISTINCT state exists")
+            .current_values
+            .insert_new(entry)?;
+        self.aggregate_distinct
+            .as_mut()
+            .expect("aggregate DISTINCT state exists")
+            .rows_in_current_set += 1;
+        self.num_entries += 1;
+        self.mem_used += entry_size;
+        Ok(IOResult::Done(sent_now))
+    }
+
+    /// Save one value in its spill part without first checking the local set.
+    fn save_distinct_value_in_spill_part(
+        &mut self,
+        hash: u64,
+        key_refs: &[ValueRef],
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<bool> {
+        turso_assert!(
+            key_refs.len() == 1,
+            "aggregate DISTINCT spill records have one key"
+        );
+        let entry_size = 8 + 1 + value_encoded_size(key_refs[0]);
+        let record_size = varint_len(entry_size as u64) + entry_size;
+        if self.mem_used.saturating_add(record_size) > self.mem_budget {
+            if let Some(completion) = self.spill_all_parts(metrics)? {
+                if !completion.succeeded() {
+                    return Ok(IOResult::IO(IOCompletions(completion)));
+                }
+            }
+        }
+
+        let partition_idx = self.partition_index(hash);
+        let added = self
+            .spill_state
+            .as_mut()
+            .expect("spill state exists")
+            .partition_buffers[partition_idx]
+            .add_distinct_disk_entry(hash, key_refs, HashEntryKind::DistinctWaiting)?;
+        self.num_entries += 1;
+        self.mem_used += added;
+        Ok(IOResult::Done(false))
+    }
+
+    /// Add one SELECT DISTINCT key and return false when it was already present.
+    fn insert_select_distinct(
+        &mut self,
+        key_refs: &[ValueRef],
+        mut metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<bool> {
+        turso_assert!(
+            self.state == HashTableState::Building || self.state == HashTableState::Spilled,
+            "cannot add a DISTINCT key in this state",
             { "state": format!("{:?}", self.state) }
         );
 
@@ -1476,7 +2614,7 @@ impl HashTable {
                 return Ok(IOResult::Done(false));
             }
 
-            let (encoded_size, entry_size) = entry_sizes(key_refs, &[]);
+            let entry_size = HashEntry::distinct_size_from_values(key_refs);
             if let Some(c) = self.spill_partitions_for_entry(entry_size, metrics.as_deref_mut())? {
                 if !c.succeeded() {
                     return Ok(IOResult::IO(IOCompletions(c)));
@@ -1487,7 +2625,7 @@ impl HashTable {
                 let spill_state = self.spill_state.as_mut().expect("spill state exists");
                 let buffer = &mut spill_state.partition_buffers[partition_idx];
                 buffer.insert(
-                    HashEntry::new(hash, key_refs, &[], 0, encoded_size)?,
+                    HashEntry::new_distinct(hash, key_refs, HashEntryKind::DistinctSent)?,
                     entry_size,
                 )?;
                 let new_place = match place {
@@ -1514,7 +2652,7 @@ impl HashTable {
             }
         }
 
-        let (encoded_size, entry_size) = entry_sizes(key_refs, &[]);
+        let entry_size = HashEntry::distinct_size_from_values(key_refs);
         if self.mem_used + entry_size > self.mem_budget {
             if self.spill_state.is_none() {
                 let partition_count = self.choose_partition_count(entry_size);
@@ -1524,13 +2662,15 @@ impl HashTable {
                 self.record_distinct_key_places()?;
                 self.state = HashTableState::Spilled;
             }
-            return self.insert_distinct(key_refs, metrics);
+            return self.insert_select_distinct(key_refs, metrics);
         }
 
+        let bucket_idx = (hash as usize) % self.buckets.len();
         if self.buckets[bucket_idx].entries.is_empty() {
             self.non_empty_buckets.try_push(bucket_idx)?;
         }
-        self.buckets[bucket_idx].insert(HashEntry::new(hash, key_refs, &[], 0, encoded_size)?)?;
+        let entry = HashEntry::new_distinct(hash, key_refs, HashEntryKind::DistinctSent)?;
+        self.buckets[bucket_idx].insert(entry)?;
         self.num_entries += 1;
         self.mem_used += entry_size;
         Ok(IOResult::Done(true))
@@ -1724,6 +2864,7 @@ impl HashTable {
             self.non_empty_buckets.clear();
             self.probe_spill_state = None;
             self.grace_state = None;
+            self.aggregate_distinct = None;
             return Ok(());
         }
 
@@ -1749,6 +2890,7 @@ impl HashTable {
         self.probe_entry_idx = 0;
         self.current_spill_partition_idx = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
+        self.aggregate_distinct = None;
         Ok(())
     }
 
@@ -1771,6 +2913,49 @@ impl HashTable {
         }
         // Clear in-memory matched bits; spilled partitions will have their own.
         self.matched_bits.clear();
+        self.non_empty_buckets.clear();
+        Ok(())
+    }
+
+    /// Move the current aggregate DISTINCT values into their spill parts.
+    fn move_distinct_values_to_spill_parts(&mut self) -> Result<()> {
+        let partitioning = self
+            .spill_state
+            .as_ref()
+            .expect("spill state must exist")
+            .partitioning;
+        let aggregate_state = self
+            .aggregate_distinct
+            .as_mut()
+            .expect("aggregate DISTINCT state exists");
+        let write_small_entries = aggregate_state.write_each_row_to_parts;
+        let entries = aggregate_state
+            .current_values
+            .take_entries(self.initial_buckets)?;
+        aggregate_state.rows_in_current_set = 0;
+        let spill_state = self.spill_state.as_mut().expect("spill state must exist");
+        if write_small_entries {
+            let old_mem: usize = entries.iter().map(HashEntry::size_bytes).sum();
+            let mut new_mem = 0;
+            for entry in entries {
+                let partition_idx = partitioning.index(entry.hash);
+                new_mem += spill_state.partition_buffers[partition_idx].add_distinct_disk_entry(
+                    entry.hash,
+                    &[entry.values().next().expect("a DISTINCT entry has one key")],
+                    entry.kind,
+                )?;
+            }
+            self.mem_used = self
+                .mem_used
+                .saturating_sub(old_mem)
+                .saturating_add(new_mem);
+        } else {
+            for entry in entries {
+                let partition_idx = partitioning.index(entry.hash);
+                let entry_size = entry.size_bytes();
+                spill_state.partition_buffers[partition_idx].insert(entry, entry_size)?;
+            }
+        }
         Ok(())
     }
 
@@ -1782,9 +2967,10 @@ impl HashTable {
         mut metrics: Option<&mut HashJoinMetrics>,
     ) -> Result<Option<Completion>> {
         let num_keys = self.num_keys;
+        let use_small_distinct_entries = self.aggregate_distinct.is_some();
         let spill_state = self.spill_state.as_mut().expect("Spill state must exist");
         let Some((completion, mem_freed)) =
-            spill_state.spill(num_keys, partition_indices, |partition| {
+            spill_state.spill(num_keys, partition_indices, use_small_distinct_entries, |partition| {
                 if let Some(metrics) = metrics.as_deref_mut() {
                     let chunk_size = partition
                         .chunks
@@ -1852,7 +3038,23 @@ impl HashTable {
         self.spill_partitions(&partitions_to_spill, metrics)
     }
 
-    /// Convert a never-spilled partition buffer into in-memory buckets for probing.
+    /// Write every non-empty aggregate DISTINCT part in one I/O request.
+    fn spill_all_parts(
+        &mut self,
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> Result<Option<Completion>> {
+        let spill_state = self.spill_state.as_ref().expect("spill state must exist");
+        let partition_ids: Vec<usize> = spill_state
+            .partition_buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, partition)| !partition.is_empty())
+            .map(|(idx, _)| idx)
+            .try_collect()?;
+        self.spill_partitions(&partition_ids, metrics)
+    }
+
+    /// Change a part that stayed in memory into the form used for final reads.
     fn materialize_partition_in_memory(&mut self, partition_idx: usize) -> Result<()> {
         let spill_state = self.spill_state.as_mut().expect("spill state must exist");
         if spill_state.find_partition(partition_idx).is_some() {
@@ -1865,15 +3067,24 @@ impl HashTable {
         }
 
         let entries = std::mem::replace(&mut partition_buffer.entries, vec![]);
-        // we don't change self.mem_used here, as these entries
-        // were always in memory. we’re just changing their layout
+        // These entries were already counted. Only their layout changes here.
         partition_buffer.mem_used = 0;
 
-        let bucket_count = entries.len().next_power_of_two().max(64);
-        let mut buckets: Vec<_> = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
-        for entry in entries {
-            let bucket_idx = (entry.hash as usize) % bucket_count;
-            buckets[bucket_idx].insert(entry)?;
+        let mut buckets = vec![];
+        let mut loaded_distinct_values = None;
+        if self.aggregate_distinct.is_some() {
+            let mut set = DistinctValueSet::with_expected_entries(entries.len())?;
+            for entry in entries {
+                set.insert_or_update(entry, &self.collations)?;
+            }
+            loaded_distinct_values = Some(LoadedDistinctSet::Values(set));
+        } else {
+            let bucket_count = entries.len().next_power_of_two().max(64);
+            buckets = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
+            for entry in entries {
+                let bucket_idx = (entry.hash as usize) % bucket_count;
+                buckets[bucket_idx].insert(entry)?;
+            }
         }
 
         let matched_bits = if self.track_matched {
@@ -1887,6 +3098,7 @@ impl HashTable {
         let mut partition = SpilledPartition::new(partition_idx);
         partition.state = PartitionState::InMemory;
         partition.buckets = buckets;
+        partition.loaded_distinct_values = loaded_distinct_values;
         partition.matched_bits = matched_bits;
         partition.resident_mem = 0;
         spill_state.partitions.try_push(partition)?;
@@ -1904,6 +3116,13 @@ impl HashTable {
         );
 
         if self.spill_state.is_some() {
+            if self
+                .aggregate_distinct
+                .as_ref()
+                .is_some_and(|state| !state.current_values.is_empty())
+            {
+                self.move_distinct_values_to_spill_parts()?;
+            }
             {
                 // Check for pending writes from previous call
                 let spill_state = self.spill_state.as_ref().expect("spill state must exist");
@@ -1924,20 +3143,32 @@ impl HashTable {
                     if partition.is_empty() {
                         continue;
                     }
-                    if spill_state.find_partition(partition_idx).is_some() {
+                    if self.aggregate_distinct.is_some()
+                        || spill_state.find_partition(partition_idx).is_some()
+                    {
                         spill_targets.try_push(partition_idx)?;
                     } else {
                         materialize_targets.try_push(partition_idx)?;
                     }
                 }
             }
-            for partition_idx in spill_targets {
+            if self.aggregate_distinct.is_some() {
                 if let Some(completion) =
-                    self.spill_partitions(&[partition_idx], metrics.as_deref_mut())?
+                    self.spill_partitions(&spill_targets, metrics.as_deref_mut())?
                 {
-                    // Return I/O completion to caller, they will re-enter after completion
                     if !completion.finished() {
                         io_yield_one!(completion);
+                    }
+                }
+            } else {
+                for partition_idx in spill_targets {
+                    if let Some(completion) =
+                        self.spill_partitions(&[partition_idx], metrics.as_deref_mut())?
+                    {
+                        // The caller waits for this write, then calls this function again.
+                        if !completion.finished() {
+                            io_yield_one!(completion);
+                        }
                     }
                 }
             }
@@ -1946,6 +3177,9 @@ impl HashTable {
             }
         }
         self.current_spill_partition_idx = 0;
+        if let Some(state) = self.aggregate_distinct.as_mut() {
+            state.next_entry = 0;
+        }
         self.state = HashTableState::Probing;
         Ok(IOResult::Done(()))
     }
@@ -1962,6 +3196,201 @@ impl HashTable {
             return None;
         }
         self.current_probe_keys.take()
+    }
+
+    /// Return the next saved DISTINCT value that its aggregate has not seen.
+    pub fn next_saved_distinct_value(
+        &mut self,
+        mut metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<Option<Value>> {
+        turso_assert!(
+            self.aggregate_distinct.is_some(),
+            "final DISTINCT scan needs an aggregate DISTINCT table"
+        );
+
+        if matches!(
+            self.state,
+            HashTableState::Building | HashTableState::Spilled
+        ) {
+            return_if_io!(self.finalize_build(metrics.as_deref_mut()));
+        }
+        turso_assert!(
+            self.state == HashTableState::Probing,
+            "cannot scan DISTINCT keys in this state",
+            { "state": format!("{:?}", self.state) }
+        );
+
+        loop {
+            let Some(spill_state) = self.spill_state.as_ref() else {
+                return Ok(IOResult::Done(None));
+            };
+            let Some(partition) = spill_state.partitions.get(self.current_spill_partition_idx)
+            else {
+                return Ok(IOResult::Done(None));
+            };
+            let partition_idx = partition.partition_idx;
+
+            if !partition.is_loaded() {
+                return_if_io!(self.load_spilled_partition(partition_idx, metrics.as_deref_mut()));
+            }
+
+            let mut next_entry = self
+                .aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .next_entry;
+            let next_value = {
+                let spill_state = self.spill_state.as_mut().expect("spill state exists");
+                let partition = spill_state
+                    .find_partition_mut(partition_idx)
+                    .expect("DISTINCT partition exists");
+                let distinct_values = partition
+                    .loaded_distinct_values
+                    .as_mut()
+                    .expect("loaded DISTINCT part has a value set");
+                let mut value = None;
+                match distinct_values {
+                    LoadedDistinctSet::Integers(set) => {
+                        while next_entry < set.entries.len() {
+                            let entry = &mut set.entries[next_entry];
+                            next_entry += 1;
+                            if entry.kind == HashEntryKind::DistinctWaiting {
+                                entry.kind = HashEntryKind::DistinctSent;
+                                value = Some(Value::from_i64(entry.value));
+                                break;
+                            }
+                        }
+                    }
+                    LoadedDistinctSet::Values(set) => {
+                        while next_entry < set.entries.len() {
+                            let entry = &mut set.entries[next_entry];
+                            next_entry += 1;
+                            if entry.kind == HashEntryKind::DistinctWaiting {
+                                entry.kind = HashEntryKind::DistinctSent;
+                                let key = entry.values().next().ok_or_else(|| {
+                                    LimboError::InternalError(
+                                        "aggregate DISTINCT entry has no key".to_string(),
+                                    )
+                                })?;
+                                value = Some(key.to_owned()?);
+                                break;
+                            }
+                        }
+                    }
+                    LoadedDistinctSet::Empty => {
+                        unreachable!("loaded DISTINCT part has a value set")
+                    }
+                }
+                value
+            };
+            {
+                let state = self
+                    .aggregate_distinct
+                    .as_mut()
+                    .expect("aggregate DISTINCT state exists");
+                state.next_entry = next_entry;
+            }
+            if next_value.is_some() {
+                return Ok(IOResult::Done(next_value));
+            }
+
+            let has_file_data = {
+                let spill_state = self.spill_state.as_mut().expect("spill state exists");
+                let partition = spill_state
+                    .find_partition_mut(partition_idx)
+                    .expect("DISTINCT partition exists");
+                let has_file_data = !partition.chunks.is_empty();
+                partition.loaded_distinct_values = None;
+                partition.resident_mem = 0;
+                has_file_data
+            };
+            turso_assert!(has_file_data, "aggregate DISTINCT partitions are spilled");
+            self.loaded_partitions_lru
+                .borrow_mut()
+                .retain(|idx| *idx != partition_idx);
+            self.current_spill_partition_idx += 1;
+            let state = self
+                .aggregate_distinct
+                .as_mut()
+                .expect("aggregate DISTINCT state exists");
+            state.next_entry = 0;
+        }
+    }
+
+    /// Count saved non-NULL values in one call, even when disk reads must wait.
+    pub fn count_saved_distinct_values(
+        &mut self,
+        mut metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<u64> {
+        turso_assert!(
+            self.aggregate_distinct.is_some(),
+            "bulk DISTINCT count needs an aggregate DISTINCT table"
+        );
+        if matches!(
+            self.state,
+            HashTableState::Building | HashTableState::Spilled
+        ) {
+            return_if_io!(self.finalize_build(metrics.as_deref_mut()));
+        }
+
+        let count_mode = self
+            .aggregate_distinct
+            .as_ref()
+            .expect("aggregate DISTINCT state exists")
+            .is_count();
+        let bitmap_count = if count_mode {
+            self.aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .count_bitmap()
+                .count()
+        } else {
+            0
+        };
+        if count_mode && self.spill_state.is_none() {
+            let saved_count = self
+                .aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .current_values
+                .entries
+                .iter()
+                .filter(|entry| !matches!(entry.values().next(), Some(ValueRef::Null) | None))
+                .count() as u64;
+            let count = bitmap_count
+                .checked_add(saved_count)
+                .ok_or(LimboError::IntegerOverflow)?;
+            return Ok(IOResult::Done(count));
+        }
+
+        loop {
+            match self.next_saved_distinct_value(metrics.as_deref_mut())? {
+                IOResult::Done(Some(value)) => {
+                    if !matches!(value, Value::Null) {
+                        let state = self
+                            .aggregate_distinct
+                            .as_mut()
+                            .expect("aggregate DISTINCT state exists");
+                        state.saved_value_count = state
+                            .saved_value_count
+                            .checked_add(1)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                    }
+                }
+                IOResult::Done(None) => {
+                    let saved_count = self
+                        .aggregate_distinct
+                        .as_ref()
+                        .expect("aggregate DISTINCT state exists")
+                        .saved_value_count;
+                    let count = bitmap_count
+                        .checked_add(saved_count)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    return Ok(IOResult::Done(count));
+                }
+                IOResult::IO(io) => return Ok(IOResult::IO(io)),
+            }
+        }
     }
 
     /// Probe the hash table with the given keys, returns the first matching entry if found.
@@ -2382,7 +3811,10 @@ impl HashTable {
             .is_some_and(|p| p.is_loaded())
     }
 
-    /// Re-entrantly load spilled partitions from disk
+    /// Load one spilled part from disk.
+    ///
+    /// A caller may call this again after an I/O wait. The saved state resumes
+    /// at the read or parse step that still needs work.
     pub fn load_spilled_partition(
         &mut self,
         partition_idx: usize,
@@ -2424,9 +3856,24 @@ impl HashTable {
                                 && spilled.current_chunk_idx == 0;
                             if is_first_load {
                                 let total_entries = spilled.total_num_entries();
-                                let bucket_count = total_entries.next_power_of_two().max(64);
-                                spilled.buckets =
-                                    (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
+                                if self.aggregate_distinct.is_some() {
+                                    let max_expected = self
+                                        .mem_budget
+                                        .checked_div(std::mem::size_of::<IntegerSetEntry>())
+                                        .unwrap_or(0)
+                                        .max(1);
+                                    spilled.loaded_distinct_values =
+                                        Some(LoadedDistinctSet::with_expected_entries(
+                                            total_entries.min(max_expected),
+                                        )?);
+                                    spilled.buckets.clear();
+                                } else {
+                                    let bucket_count = total_entries.next_power_of_two().max(64);
+                                    spilled.buckets = (0..bucket_count)
+                                        .map(|_| HashBucket::new())
+                                        .try_collect()?;
+                                    spilled.loaded_distinct_values = None;
+                                }
                                 spilled.parsed_entries = 0;
                                 spilled.partial_entry.clear();
                             }
@@ -2493,7 +3940,7 @@ impl HashTable {
         }
     }
 
-    /// Parse entries from the current chunk buffer into buckets for a partition.
+    /// Read complete entries from the current buffer into the loaded part.
     fn parse_partition_chunk(
         &mut self,
         partition_idx: usize,
@@ -2558,14 +4005,21 @@ impl HashTable {
 
                 let start = offset + varint_size;
                 let end = start + entry_len as usize;
-                let (entry, consumed) = HashEntry::deserialize(&parse_buf[start..end], num_keys)?;
-                turso_assert!(
-                    consumed == entry_len as usize,
-                    "expected to consume entire entry"
-                );
-
-                let bucket_idx = (entry.hash as usize) % partition.buckets.len();
-                partition.buckets[bucket_idx].insert(entry)?;
+                if self.aggregate_distinct.is_some() {
+                    partition
+                        .loaded_distinct_values
+                        .as_mut()
+                        .expect("loaded DISTINCT part has a value set")
+                        .insert_spill_entry(&parse_buf[start..end], &self.collations)?;
+                } else {
+                    let (entry, consumed) = HashEntry::deserialize(&parse_buf[start..end], num_keys)?;
+                    turso_assert!(
+                        consumed == entry_len as usize,
+                        "expected to consume entire entry"
+                    );
+                    let bucket_idx = (entry.hash as usize) % partition.buckets.len();
+                    partition.buckets[bucket_idx].insert(entry)?;
+                }
                 partition.parsed_entries += 1;
                 offset += total_needed;
             }
@@ -2597,7 +4051,12 @@ impl HashTable {
                 }
                 partition.state = PartitionState::Loaded;
                 // `record_partition_resident` is the only place that sets `resident_mem`.
-                let resident_mem = Self::partition_bucket_mem(&partition.buckets);
+                let resident_mem = if let Some(distinct_values) = &partition.loaded_distinct_values
+                {
+                    distinct_values.memory_bytes()
+                } else {
+                    Self::partition_bucket_mem(&partition.buckets)
+                };
                 // Release staging buffer to free memory now that buckets are built.
                 partition.buffer_len.store(0, atomic::Ordering::SeqCst);
                 partition.read_buffer.write().clear();
@@ -2682,6 +4141,10 @@ impl HashTable {
     }
 
     /// Approximate memory used by a partition's buckets.
+    ///
+    /// Empty bucket headers are lookup space, not row data. Charging them here
+    /// can remove a part as soon as it loads and read it again for the next row.
+    /// Aggregate DISTINCT uses its own value set and counts all of its memory.
     fn partition_bucket_mem(buckets: &[HashBucket]) -> usize {
         buckets.iter().map(|b| b.size_bytes()).sum()
     }
@@ -2854,7 +4317,7 @@ impl HashTable {
         let Some((completion, mem_freed)) =
             probe_state
                 .spill
-                .spill(num_keys, &[partition_idx], |partition| {
+                .spill(num_keys, &[partition_idx], false, |partition| {
                     if let Some(metrics) = metrics.as_deref_mut() {
                         let chunk_size = partition
                             .chunks
@@ -3238,6 +4701,7 @@ impl HashTable {
         let _ = self.spill_state.take();
         self.probe_spill_state = None;
         self.grace_state = None;
+        self.aggregate_distinct = None;
     }
 }
 
@@ -3268,6 +4732,8 @@ mod hashtests {
     use crate::alloc::vec;
     use crate::io::Buffer;
     use crate::MemoryIO;
+    #[cfg(feature = "io_memory_yield")]
+    use crate::MemoryYieldIO;
 
     /// An entry with the join `key_values` and the `payload_values`.
     fn entry_with_payload(
@@ -3528,6 +4994,487 @@ mod hashtests {
             .unwrap();
         assert!(result.is_none());
         assert_eq!(metrics.probe_calls, 3);
+    }
+
+    #[test]
+    fn aggregate_distinct_does_not_read_spill_files_while_rows_are_added() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 2 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::Binary],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(128),
+        };
+        let mut hash_table = HashTable::new(config, io).unwrap();
+        let mut metrics = HashJoinMetrics::default();
+        let mut sent_to_aggregate = std::collections::BTreeSet::new();
+
+        for value in (0..400).chain(0..400).chain(200..600) {
+            let key = vec![Value::from_i64(value)];
+            let key_refs = vec![key[0].as_ref()];
+            loop {
+                match hash_table
+                    .insert_aggregate_distinct(&key_refs, Some(&mut metrics))
+                    .unwrap()
+                {
+                    IOResult::Done(send_now) => {
+                        if send_now {
+                            sent_to_aggregate.insert(value);
+                        }
+                        assert!(hash_table.mem_used <= hash_table.mem_budget);
+                        break;
+                    }
+                    IOResult::IO(_) => continue,
+                }
+            }
+        }
+
+        assert!(hash_table.has_spilled());
+        assert_eq!(metrics.load_bytes_read, 0);
+        assert!(
+            hash_table
+                .aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .write_each_row_to_parts,
+            "mostly new input must write each row to its spill part"
+        );
+
+        let mut read_after_spill = std::collections::BTreeSet::new();
+        loop {
+            match hash_table
+                .next_saved_distinct_value(Some(&mut metrics))
+                .unwrap()
+            {
+                IOResult::Done(Some(Value::Numeric(Numeric::Integer(value)))) => {
+                    assert!(read_after_spill.insert(value), "saved value returned twice");
+                    assert!(
+                        hash_table.mem_used + hash_table.loaded_partitions_mem
+                            <= hash_table.mem_budget
+                    );
+                }
+                IOResult::Done(Some(value)) => panic!("wrong saved value: {value:?}"),
+                IOResult::Done(None) => break,
+                IOResult::IO(_) => continue,
+            }
+        }
+
+        assert!(metrics.load_bytes_read > 0);
+        assert!(sent_to_aggregate.is_disjoint(&read_after_spill));
+        sent_to_aggregate.append(&mut read_after_spill);
+        assert_eq!(sent_to_aggregate, (0..600).collect());
+    }
+
+    #[test]
+    fn aggregate_distinct_keeps_a_local_set_when_rows_repeat() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 2 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::Binary],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(128),
+        };
+        let mut hash_table = HashTable::new(config, io).unwrap();
+        let mut sent_to_aggregate = 0u64;
+
+        for value in 0..200 {
+            for _ in 0..2 {
+                let key = vec![Value::from_i64(value)];
+                let key_refs = [key[0].as_ref()];
+                loop {
+                    match hash_table
+                        .insert_aggregate_distinct(&key_refs, None)
+                        .unwrap()
+                    {
+                        IOResult::Done(send_now) => {
+                            sent_to_aggregate += u64::from(send_now);
+                            break;
+                        }
+                        IOResult::IO(_) => continue,
+                    }
+                }
+            }
+        }
+
+        assert!(hash_table.has_spilled());
+        assert!(
+            !hash_table
+                .aggregate_distinct
+                .as_ref()
+                .expect("aggregate DISTINCT state exists")
+                .write_each_row_to_parts,
+            "repeated input must keep the local value set"
+        );
+        let saved_value_count = loop {
+            match hash_table.count_saved_distinct_values(None).unwrap() {
+                IOResult::Done(count) => break count,
+                IOResult::IO(_) => continue,
+            }
+        };
+        assert_eq!(sent_to_aggregate + saved_value_count, 200);
+    }
+
+    #[test]
+    fn count_distinct_skips_null_after_spill() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 2 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::Binary],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(128),
+        };
+        let mut hash_table = HashTable::new(config, io).unwrap();
+        for value in (0..200)
+            .map(|value| Value::from_i64(value * 10_000))
+            .chain([Value::Null])
+        {
+            let key = vec![value];
+            let key_refs = [key[0].as_ref()];
+            loop {
+                match hash_table
+                    .insert_count_distinct(&key_refs, None)
+                    .unwrap()
+                {
+                    IOResult::Done(send_now) => {
+                        assert!(!send_now, "COUNT values are added in one final step");
+                        break;
+                    }
+                    IOResult::IO(_) => continue,
+                }
+            }
+        }
+
+        assert!(hash_table.has_spilled());
+        let count = loop {
+            match hash_table.count_saved_distinct_values(None).unwrap() {
+                IOResult::Done(count) => break count,
+                IOResult::IO(_) => continue,
+            }
+        };
+        assert_eq!(count, 200);
+    }
+
+    #[test]
+    fn count_bitmap_grows_both_ways_and_stops_for_a_wide_range() {
+        let mut bitmap = CountDistinctBitmap::new();
+        let byte_limit = 64 * 1024;
+
+        for value in [0, 128, -128] {
+            assert!(matches!(
+                bitmap.insert(value, byte_limit).unwrap(),
+                BitmapInsertResult::Stored { is_new: true }
+            ));
+        }
+        assert!(matches!(
+            bitmap.insert(1_000_000, byte_limit).unwrap(),
+            BitmapInsertResult::UseValueSet
+        ));
+        assert!(bitmap.stopped_growing());
+        assert!(matches!(
+            bitmap.insert(64, byte_limit).unwrap(),
+            BitmapInsertResult::Stored { is_new: true }
+        ));
+        assert!(matches!(
+            bitmap.insert(128, byte_limit).unwrap(),
+            BitmapInsertResult::Stored { is_new: false }
+        ));
+        assert!(matches!(
+            bitmap.insert(1_000_000, byte_limit).unwrap(),
+            BitmapInsertResult::UseValueSet
+        ));
+        assert_eq!(bitmap.count(), 4);
+        assert!(bitmap.memory_bytes() <= byte_limit);
+    }
+
+    #[test]
+    fn count_bitmap_handles_i64_edges_without_growing_the_range() {
+        let mut bitmap = CountDistinctBitmap::new();
+        assert!(matches!(
+            bitmap.insert(i64::MIN, 1024).unwrap(),
+            BitmapInsertResult::Stored { is_new: true }
+        ));
+        assert!(matches!(
+            bitmap.insert(i64::MAX, 1024).unwrap(),
+            BitmapInsertResult::UseValueSet
+        ));
+        assert!(bitmap.stopped_growing());
+        assert_eq!(bitmap.count(), 1);
+    }
+
+    #[test]
+    fn count_bitmap_avoids_spill_for_a_repeated_integer_range() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 64 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::Binary],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(128),
+        };
+        let mut hash_table = HashTable::new(config, io).unwrap();
+
+        for value in (0..100_000).chain(0..100_000) {
+            let key = [Value::from_i64(value)];
+            let key_refs = [key[0].as_ref()];
+            let IOResult::Done(send_now) = hash_table
+                .insert_count_distinct(&key_refs, None)
+                .unwrap()
+            else {
+                panic!("integer bitmap must not perform I/O");
+            };
+            assert!(!send_now);
+        }
+
+        let IOResult::Done(count) = hash_table.count_saved_distinct_values(None).unwrap() else {
+            panic!("integer bitmap final count must not perform I/O");
+        };
+        let bitmap = hash_table
+            .aggregate_distinct
+            .as_ref()
+            .expect("aggregate DISTINCT state exists")
+            .count_bitmap();
+        assert_eq!(count, 100_000);
+        assert_eq!(bitmap.count(), 100_000);
+        assert!(!bitmap.stopped_growing());
+        assert!(!hash_table.has_spilled());
+        assert!(hash_table.mem_used <= hash_table.mem_budget);
+        assert!(bitmap.memory_bytes() <= 16 * 1024);
+    }
+
+    #[test]
+    fn count_distinct_combines_a_bitmap_with_spill_parts() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 2 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::Binary],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(128),
+        };
+        let mut hash_table = HashTable::new(config, io).unwrap();
+        let mut values = vec![];
+        for value in -100..=100 {
+            values.push(Value::from_i64(value));
+        }
+        values.extend([
+            Value::from_f64(10.0),
+            Value::Null,
+            Value::from_f64(10.5),
+            Value::from_f64(10.5),
+            Value::Text("10".into()),
+            Value::Text("10".into()),
+            Value::from_slice(&[1, 2, 3]).unwrap(),
+            Value::from_slice(&[1, 2, 3]).unwrap(),
+        ]);
+        for value in 0..200 {
+            values.push(Value::from_i64(1_000_000 + value * 10_000));
+        }
+        values.push(Value::from_f64(1_000_000.0));
+
+        for value in values {
+            let key = [value];
+            let key_refs = [key[0].as_ref()];
+            loop {
+                match hash_table
+                    .insert_count_distinct(&key_refs, None)
+                    .unwrap()
+                {
+                    IOResult::Done(send_now) => {
+                        assert!(!send_now);
+                        break;
+                    }
+                    IOResult::IO(_) => continue,
+                }
+            }
+        }
+
+        assert!(hash_table.has_spilled());
+        let count = loop {
+            match hash_table.count_saved_distinct_values(None).unwrap() {
+                IOResult::Done(count) => break count,
+                IOResult::IO(_) => continue,
+            }
+        };
+        let bitmap = hash_table
+            .aggregate_distinct
+            .as_ref()
+            .expect("aggregate DISTINCT state exists")
+            .count_bitmap();
+        assert_eq!(bitmap.count(), 201);
+        assert!(bitmap.stopped_growing());
+        assert_eq!(count, 404);
+        assert!(hash_table.mem_used <= hash_table.mem_budget);
+    }
+
+    #[cfg(feature = "io_memory_yield")]
+    #[test]
+    fn aggregate_distinct_resumes_every_spill_read_and_write() {
+        let io = Arc::new(MemoryYieldIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 2 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::Binary],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(128),
+        };
+        let io_for_table: Arc<dyn IO> = io.clone();
+        let mut hash_table = HashTable::new(config, io_for_table).unwrap();
+        let mut count = 0;
+        let mut io_waits = 0;
+
+        for value in (0..300).chain(0..300) {
+            let key = vec![Value::from_i64(value)];
+            let key_refs = [key[0].as_ref()];
+            loop {
+                match hash_table
+                    .insert_aggregate_distinct(&key_refs, None)
+                    .unwrap()
+                {
+                    IOResult::Done(send_now) => {
+                        count += usize::from(send_now);
+                        break;
+                    }
+                    IOResult::IO(completions) => {
+                        io_waits += 1;
+                        completions.wait(io.as_ref()).unwrap();
+                    }
+                }
+            }
+        }
+
+        loop {
+            match hash_table.count_saved_distinct_values(None).unwrap() {
+                IOResult::Done(saved) => {
+                    count += saved as usize;
+                    break;
+                }
+                IOResult::IO(completions) => {
+                    io_waits += 1;
+                    completions.wait(io.as_ref()).unwrap();
+                }
+            }
+        }
+
+        assert_eq!(count, 300);
+        assert!(io_waits > 2, "test must wait during writes and reads");
+    }
+
+    #[cfg(feature = "io_memory_yield")]
+    #[test]
+    fn count_distinct_bitmap_and_spill_parts_resume_every_read_and_write() {
+        let io = Arc::new(MemoryYieldIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 2 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::Binary],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(128),
+        };
+        let io_for_table: Arc<dyn IO> = io.clone();
+        let mut hash_table = HashTable::new(config, io_for_table).unwrap();
+        let mut io_waits = 0;
+
+        for value in (0..100).chain((0..300).map(|value| 1_000_000 + value * 10_000)) {
+            let key = [Value::from_i64(value)];
+            let key_refs = [key[0].as_ref()];
+            loop {
+                match hash_table
+                    .insert_count_distinct(&key_refs, None)
+                    .unwrap()
+                {
+                    IOResult::Done(send_now) => {
+                        assert!(!send_now);
+                        break;
+                    }
+                    IOResult::IO(completions) => {
+                        io_waits += 1;
+                        completions.wait(io.as_ref()).unwrap();
+                    }
+                }
+            }
+        }
+
+        let count = loop {
+            match hash_table.count_saved_distinct_values(None).unwrap() {
+                IOResult::Done(count) => break count,
+                IOResult::IO(completions) => {
+                    io_waits += 1;
+                    completions.wait(io.as_ref()).unwrap();
+                }
+            }
+        };
+
+        assert_eq!(count, 400);
+        assert!(io_waits > 2, "test must wait during writes and reads");
+    }
+
+    #[test]
+    fn aggregate_distinct_merges_null_numbers_text_and_blob_after_spill() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: 128,
+            num_keys: 1,
+            collations: vec![CollationSeq::NoCase],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(16),
+        };
+        let mut hash_table = HashTable::new(config, io).unwrap();
+        let values = vec![
+            Value::Null,
+            Value::from_i64(10),
+            Value::from_f64(10.0),
+            Value::Text("Hello".into()),
+            Value::Text("hello".into()),
+            Value::from_slice(&[1, 2, 3]).unwrap(),
+        ];
+        let mut count = 0;
+
+        for _ in 0..20 {
+            for key_value in &values {
+                let key = vec![key_value.try_clone().unwrap()];
+                let key_refs = vec![key[0].as_ref()];
+                loop {
+                    match hash_table
+                        .insert_aggregate_distinct(&key_refs, None)
+                        .unwrap()
+                    {
+                        IOResult::Done(send_now) => {
+                            count += usize::from(send_now);
+                            break;
+                        }
+                        IOResult::IO(_) => continue,
+                    }
+                }
+            }
+        }
+
+        loop {
+            match hash_table.next_saved_distinct_value(None).unwrap() {
+                IOResult::Done(Some(_)) => count += 1,
+                IOResult::Done(None) => break,
+                IOResult::IO(_) => continue,
+            }
+        }
+        assert_eq!(count, 4);
     }
 
     #[test]
@@ -4184,10 +6131,10 @@ mod hashtests {
         entry.append_to(1, &mut buf);
 
         // Compute the exact offset of the *first* type tag.
-        // Layout: [0..8] hash | [8..16] rowid | varint(num_keys) | type | payload...
+        // Layout: hash | rowid | entry kind | key count | type | value bytes.
         let mut corrupted = buf.clone();
 
-        let mut offset = 16;
+        let mut offset = 17;
         let (_num_keys, varint_len) = read_varint(&corrupted[offset..]).unwrap();
         offset += varint_len;
         corrupted[offset] = 0xFF;
