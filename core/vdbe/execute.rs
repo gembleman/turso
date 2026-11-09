@@ -13780,6 +13780,9 @@ pub fn op_open_write(
     if connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
+    if program.writes_stats_tables && *db == crate::MAIN_DB_ID {
+        crate::stats::note_stats_table_write(connection);
+    }
     // A multi-row INSERT runs OpenWrite on its indexes for each row, so the
     // main database takes the fast paths that op_open_read also uses.
     let pager = pager_for_db(connection, pager, *db)?;
