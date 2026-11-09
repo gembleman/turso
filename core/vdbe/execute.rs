@@ -13109,8 +13109,8 @@ pub(super) fn op_open_write(
     if connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
-    if program.writes_stats_tables && *db == crate::MAIN_DB_ID {
-        crate::stats::note_stats_table_write(connection);
+    if program.stats_write_dbs.contains(db) {
+        crate::stats::note_stats_table_write(connection, *db);
     }
     // A multi-row INSERT runs OpenWrite on its indexes for each row, so the
     // main database takes the fast paths that op_open_read also uses.
@@ -13481,8 +13481,8 @@ pub(super) fn op_destroy(
         insn
     );
     check_db_write_allowed(program, state, None)?;
-    if program.writes_stats_tables && *db == MAIN_DB_ID {
-        crate::stats::note_stats_table_write(connection);
+    if program.stats_write_dbs.contains(db) {
+        crate::stats::note_stats_table_write(connection, *db);
     }
     let mv_store = connection.mv_store_for_db(*db);
     if mv_store.is_some() {
@@ -13534,9 +13534,9 @@ pub(super) fn op_clear_btree(
     pager: &Arc<Pager>,
 ) -> InsnResult {
     check_db_write_allowed(program, state, None)?;
-    if program.writes_stats_tables {
-        if let Insn::ClearBtree { db: MAIN_DB_ID, .. } = insn {
-            crate::stats::note_stats_table_write(connection);
+    if let Insn::ClearBtree { db, .. } = insn {
+        if program.stats_write_dbs.contains(db) {
+            crate::stats::note_stats_table_write(connection, *db);
         }
     }
     match op_clear_btree_inner(program, state, insn, connection, pager) {
