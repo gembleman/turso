@@ -323,6 +323,9 @@ pub struct ProgramBuilder {
     /// The mode in which the query is being executed.
     mode: BuilderQueryMode,
     pub flags: ProgramBuilderFlags,
+    /// Set by translate paths that write `sqlite_stat1`/`sqlite_stat4` without
+    /// an `OpenWrite` on them (whole-table DELETE clears the b-tree directly).
+    writes_stats_tables: bool,
     /// True once any `Insn::Function` has been
     /// emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
@@ -897,6 +900,7 @@ impl ProgramBuilder {
             mode: BuilderQueryMode::new(query_mode),
             reg_result_cols_start: None,
             flags: ProgramBuilderFlags::new(is_subprogram),
+            writes_stats_tables: false,
             emitted_function_call: false,
             emitted_abort: false,
             trigger,
@@ -1064,6 +1068,13 @@ impl ProgramBuilder {
     /// statement.
     pub(crate) const fn mark_may_abort(&mut self) {
         self.emitted_abort = true;
+    }
+
+    /// The statement writes `sqlite_stat1`/`sqlite_stat4` through an instruction
+    /// other than `OpenWrite` (`ClearBtree`, `Destroy`), which the scan in
+    /// [`Self::build`] cannot see.
+    pub fn note_stats_table_write(&mut self) {
+        self.writes_stats_tables = true;
     }
 
     pub(crate) const fn capture_data_changes_info(&self) -> &Option<CaptureDataChangesInfo> {
@@ -2808,18 +2819,23 @@ impl ProgramBuilder {
             && self.flags.is_multi_write()
             && self.may_abort();
 
-        let writes_stats_tables = self.insns.iter().any(|insn| match insn {
-            Insn::OpenWrite {
-                cursor_id,
-                db: crate::MAIN_DB_ID,
-                ..
-            } => match &self.cursor_ref[*cursor_id].1 {
-                CursorType::BTreeTable(table) => crate::stats::is_stats_table(table.name.as_str()),
-                CursorType::BTreeIndex(index) => crate::stats::is_stats_table(&index.table_name),
+        let writes_stats_tables = self.writes_stats_tables
+            || self.insns.iter().any(|insn| match insn {
+                Insn::OpenWrite {
+                    cursor_id,
+                    db: crate::MAIN_DB_ID,
+                    ..
+                } => match &self.cursor_ref[*cursor_id].1 {
+                    CursorType::BTreeTable(table) => {
+                        crate::stats::is_stats_table(table.name.as_str())
+                    }
+                    CursorType::BTreeIndex(index) => {
+                        crate::stats::is_stats_table(&index.table_name)
+                    }
+                    _ => false,
+                },
                 _ => false,
-            },
-            _ => false,
-        });
+            });
 
         let prepared = PreparedProgram {
             max_registers: self.next_free_register,

@@ -2354,6 +2354,9 @@ pub(super) fn translate_drop_table(
             )
         },
     )?;
+    if crate::stats::is_stats_table(name) {
+        program.note_stats_table_write();
+    }
     emit_delete_of_dropped_table(program, resolver, connection, &tbl_name, &table, namespace)?;
     // r1 and r2. The catalog may overwrite both while it deletes its rows.
     // r2 then gets the root page that `Destroy` moved, as in SQLite's
