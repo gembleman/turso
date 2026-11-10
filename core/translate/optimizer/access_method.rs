@@ -576,14 +576,14 @@ impl AccessMethodSearch<'_, '_> {
     /// Because of that execution shape, only rowid or an index column that follows
     /// the index's leading equalities can drive `InSeek`, and the comparison
     /// collation must match the chosen index column's collation. With
-    /// `allow_eq_prefix` false only the first column of an index qualifies.
+    /// `read_mode` `RowIdOnly` (a multi-index branch) only the first column of an
+    /// index qualifies.
     ///
     /// `alternative_is_ordered` says that the plain btree access this one would
     /// replace returns rows in the `ORDER BY` order, which `InSeek` does not.
     ///
     /// A branch of a multi-index scan passes its own constraints, its own terms and
     /// one input row.
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn choose_best_in_seek_candidate(
         &self,
         rhs_constraints: &TableConstraints,
@@ -591,7 +591,6 @@ impl AccessMethodSearch<'_, '_> {
         input_cardinality: f64,
         best_cost: Cost,
         read_mode: BranchReadMode,
-        allow_eq_prefix: bool,
         alternative_is_ordered: bool,
     ) -> Result<Option<ChosenInSeekCandidate>> {
         let Self {
@@ -626,8 +625,8 @@ impl AccessMethodSearch<'_, '_> {
         for candidate in rhs_constraints.candidates.iter() {
             // The equalities that fix the leading index columns. The IN constrains
             // the column after them.
-            let eq_prefix = match (&candidate.index, allow_eq_prefix) {
-                (Some(_), true) => in_seek_eq_prefix(
+            let eq_prefix = match (&candidate.index, read_mode) {
+                (Some(_), BranchReadMode::FullRow) => in_seek_eq_prefix(
                     rhs_constraints,
                     &candidate.refs,
                     lhs_mask,
@@ -790,7 +789,6 @@ impl AccessMethodSearch<'_, '_> {
             self.input_cardinality,
             best_cost,
             BranchReadMode::FullRow,
-            true,
             alternative_is_ordered,
         )?
         .map(|chosen| -> Result<(AccessMethod, Cost)> {

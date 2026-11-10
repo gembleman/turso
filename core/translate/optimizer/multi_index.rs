@@ -459,7 +459,6 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             in_seek_threshold,
             BranchReadMode::RowIdOnly,
             false,
-            false,
         )? {
             let Some(source) = in_seek_source_from_expr(
                 &branch_terms[chosen_in_seek.constraint_idx].expr,
