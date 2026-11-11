@@ -273,8 +273,7 @@ impl HashEntry {
 
     /// Estimate the memory used by one DISTINCT entry.
     fn distinct_size_from_values<V: AsValueRef>(key: &[V]) -> usize {
-        let (encoded_size, _) = entry_sizes(key, &[]);
-        std::mem::size_of::<Self>() + encoded_size
+        entry_sizes(key, &[]).1
     }
 
     /// The payload values, after the `num_keys` join key values. Empty when
@@ -290,11 +289,7 @@ impl HashEntry {
 
     /// The size of this entry for the memory budget, as [entry_sizes] returns it.
     fn size_bytes(&self) -> usize {
-        if self.kind == HashEntryKind::HashJoin {
-            ENTRY_HEADER_SIZE + self.values().map(value_budget_size).sum::<usize>()
-        } else {
-            std::mem::size_of::<Self>() + self.values.len()
-        }
+        std::mem::size_of::<Self>() + self.values.len()
     }
 
     /// The bytes of the join key values, the number of payload values, and the
@@ -532,37 +527,21 @@ impl<'a> Iterator for EntryValues<'a> {
     }
 }
 
-/// The size of the hash, the rowid and the kind of an entry.
-const ENTRY_HEADER_SIZE: usize = 8 + 8 + 1;
-
 /// The number of bytes that [append_value] writes for the values of an entry, and
-/// the size of the entry for the memory budget of a hash table. The size for the
-/// budget is a lightweight estimate, not a precise measurement.
+/// the size of the entry for the memory budget of a hash table: the entry struct
+/// and these bytes.
 ///
 /// The hash table needs both sizes of each row, thus one pass over the values
 /// gives them.
 #[inline(always)]
 fn entry_sizes<V: AsValueRef>(keys: &[V], payload: &[V]) -> (usize, usize) {
     let mut encoded_size = 0;
-    let mut budget_size = ENTRY_HEADER_SIZE;
     for values in [keys, payload] {
         for value in values {
-            let value = value.as_value_ref();
-            encoded_size += value_encoded_size(value);
-            budget_size += value_budget_size(value);
+            encoded_size += value_encoded_size(value.as_value_ref());
         }
     }
-    (encoded_size, budget_size)
-}
-
-#[inline(always)]
-fn value_budget_size(value: ValueRef) -> usize {
-    match value {
-        ValueRef::Null => 1,
-        ValueRef::Numeric(_) => 8,
-        ValueRef::Text(t) => t.as_str().len(),
-        ValueRef::Blob(b) => b.len(),
-    }
+    (encoded_size, std::mem::size_of::<HashEntry>() + encoded_size)
 }
 
 #[inline(always)]
@@ -6936,6 +6915,30 @@ mod hashtests {
             let key = vec![Value::from_i64(rowid)];
             let _ = ht.insert_row(&key, &[], rowid, None);
         }
+    }
+
+    #[test]
+    fn test_hash_table_spills_when_entry_structs_exceed_budget() {
+        let count = 1000;
+        let min_bytes_held =
+            // Each entry holds its struct and the 9 bytes of one encoded integer.
+            count * (std::mem::size_of::<HashEntry>() + 9);
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 4,
+            mem_budget: min_bytes_held - 1,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            ..Default::default()
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        insert_many_force_spill(&mut ht, 0, count as i64);
+        assert!(
+            ht.has_spilled(),
+            "{count} integer keys hold at least {min_bytes_held} bytes, over the budget"
+        );
     }
 
     #[test]
