@@ -14,6 +14,7 @@ use crate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
             as_binary_components, bound_to_table, do_comparison_affinity, expr_is_volatile,
+            expr_references_outer_query,
             get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
         },
         expression_index::index_expression_position,
@@ -452,6 +453,7 @@ fn estimate_selectivity(
     op: ConstraintOperator,
     params: &CostModelParams,
     is_rowid: bool,
+    is_join_probe: bool,
 ) -> f64 {
     // Get ANALYZE stats for this table if available
     let table_stats = schema
@@ -501,6 +503,19 @@ fn estimate_selectivity(
                         }
                     }
                 } else {
+                    // Without stats SQLite assumes 10 rows per key on the first
+                    // column of any index (sqlite3DefaultRowEst); `index` always
+                    // has this column first. Use that for a join probe, so every
+                    // index on the probed column gets the same estimate and a
+                    // scan of the other table does not look cheaper than the
+                    // seek. A constant or parameter equality keeps
+                    // `sel_eq_indexed`: the leading column may have few distinct
+                    // values, and an IN seek on (a, b) must still beat a prefix
+                    // seek on a.
+                    if is_join_probe {
+                        return (params.rows_per_join_probe_key / params.rows_per_table_fallback)
+                            .min(1.0);
+                    }
                     return params.sel_eq_indexed;
                 }
                 // Fallback: use hardcoded selectivity for non-indexed columns
@@ -538,6 +553,7 @@ fn estimate_constraint_selectivity(
     index: Option<&Index>,
     params: &CostModelParams,
     is_rowid: bool,
+    is_join_probe: bool,
 ) -> f64 {
     // `a IS 5` filters exactly like `a = 5` — the key is never NULL — so give
     // it the `=` estimate. Only a NULL-matching `IS` keeps its own, much less
@@ -555,6 +571,7 @@ fn estimate_constraint_selectivity(
         operator,
         params,
         is_rowid,
+        is_join_probe,
     )
 }
 
@@ -1017,6 +1034,8 @@ pub fn table_constraints_from_where_clause(
                     _ => continue,
                 };
                 let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
+                let is_join_probe = !lhs_mask.is_empty()
+                    || expr_references_outer_query(constraining, table_references);
                 let selectivity = estimate_constraint_selectivity(
                     schema,
                     table_reference,
@@ -1026,6 +1045,7 @@ pub fn table_constraints_from_where_clause(
                     index,
                     params,
                     is_rowid,
+                    is_join_probe,
                 );
                 if expr.is_some() {
                     let matching_side = match side {
@@ -2138,6 +2158,7 @@ fn estimate_bound_expr_selectivity(
             index,
             params,
             is_rowid,
+            false,
         )
     };
 
@@ -2227,6 +2248,7 @@ fn estimate_bound_expr_selectivity(
                 index,
                 params,
                 is_rowid,
+                false,
             )
         }
         Expr::Like {
@@ -2484,6 +2506,8 @@ impl AccessMethodSearch<'_, '_> {
         // See [Constraint::null_matching].
         let null_matching = operator.as_ast_operator() == Some(ast::Operator::Is)
             && !is_non_null_literal(constraining_expr);
+        let lhs_mask = table_mask_from_expr(constraining_expr, table_references, subqueries)
+            .unwrap_or_else(|_| TableMask::default());
         let selectivity = estimate_constraint_selectivity(
             schema,
             table_reference,
@@ -2493,10 +2517,9 @@ impl AccessMethodSearch<'_, '_> {
             best_index.as_deref(),
             params,
             is_rowid,
+            !lhs_mask.is_empty(),
         );
 
-        let lhs_mask = table_mask_from_expr(constraining_expr, table_references, subqueries)
-            .unwrap_or_else(|_| TableMask::default());
         let is_volatile = expr_is_volatile(constraining_expr, resolver).ok()?;
 
         // Cannot use index seek if the constraining expression references the same table
