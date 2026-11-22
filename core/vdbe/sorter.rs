@@ -176,7 +176,7 @@ pub struct Sorter {
     chunk_heap: BinaryHeap<(Reverse<BoxedSortableRecord>, usize)>,
     /// The maximum size of the in-memory buffer in bytes before the records are flushed to a chunk file.
     max_buffer_size: usize,
-    /// The current size of the in-memory buffer in bytes.
+    /// The current size of the in-memory buffer in bytes, including per-record overhead.
     current_buffer_size: usize,
     /// The minimum size of a chunk read buffer in bytes. The actual buffer size can be larger if the largest
     /// record in the buffer is larger than this value.
@@ -434,13 +434,23 @@ impl Sorter {
         current
     }
 
+    /// Bytes one record occupies in memory: its arena block (header, key columns and
+    /// payload) and the pointer to it in `records`. Counting only the payload lets small
+    /// records use many times `max_buffer_size`.
+    fn in_memory_record_size(&self, payload_size: usize) -> usize {
+        (ArenaSortableRecord::payload_offset(self.key_len) + payload_size)
+            .next_multiple_of(align_of::<RecordHeader>())
+            + size_of::<ArenaSortableRecord>()
+    }
+
     pub fn insert(&mut self, record: &ImmutableRecord) -> IOResultOr<()> {
         let payload_size = record.get_payload().len();
+        let record_size = self.in_memory_record_size(payload_size);
         loop {
             match self.insert_state {
                 InsertState::Start => {
                     self.insert_state = InsertState::Insert;
-                    if self.current_buffer_size + payload_size > self.max_buffer_size {
+                    if self.current_buffer_size + record_size > self.max_buffer_size {
                         if let Some(c) = self.flush()? {
                             if !c.succeeded() {
                                 io_yield_one!(c);
@@ -466,7 +476,7 @@ impl Sorter {
                         &self.keys.key_info,
                     )?;
                     self.records.try_push(sortable_record)?;
-                    self.current_buffer_size += payload_size;
+                    self.current_buffer_size += record_size;
                     self.max_payload_size_in_buffer =
                         self.max_payload_size_in_buffer.max(payload_size);
                     self.insert_state = InsertState::Start;
@@ -1795,6 +1805,41 @@ mod tests {
                 .expect("Failed to get the next record");
         }
         assert!(!sorter.has_more());
+    }
+
+    #[test]
+    fn insert_counts_per_record_overhead_against_buffer_size() {
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let max_buffer_size = 64 * 1024;
+        let mut sorter = Sorter::new(
+            &[SortOrder::Asc],
+            try_vec![CollationSeq::BINARY].unwrap(),
+            try_vec![None].unwrap(),
+            max_buffer_size,
+            4096,
+            io.clone(),
+            crate::TempStore::Default,
+        )
+        .unwrap();
+
+        let mut max_records_in_memory = 0;
+        for i in 0..20_000i64 {
+            let values = try_vec![Value::from_i64(i), Value::from_i64(i)].unwrap();
+            let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
+            io.block(|| sorter.insert(&record))
+                .expect("Failed to insert the record");
+            max_records_in_memory = max_records_in_memory.max(sorter.records.len());
+        }
+
+        // The record headers, key columns and pointers alone must fit the budget. With
+        // payload-only accounting the 64 KiB budget admits thousands of 12 byte payloads.
+        let overhead =
+            ArenaSortableRecord::payload_offset(1) + size_of::<ArenaSortableRecord>();
+        assert!(
+            max_records_in_memory * overhead <= max_buffer_size,
+            "{max_records_in_memory} records in memory exceed the {max_buffer_size} byte budget"
+        );
+        assert!(!sorter.chunks.is_empty());
     }
 
     #[cfg(all(
