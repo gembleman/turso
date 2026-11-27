@@ -1638,6 +1638,7 @@ impl Connection {
         use crate::util::MEMORY_PATH;
         let opts = OpenOptions::parse(uri)?;
         let flags = opts.get_flags()?;
+        let db_opts = db_opts.with_immutable(db_opts.immutable || opts.immutable);
         let encryption_opts = opts.encryption_opts()?;
         if opts.path == MEMORY_PATH || matches!(opts.mode, OpenMode::Memory) {
             let io = Arc::new(MemoryIO::new());
@@ -1709,6 +1710,11 @@ impl Connection {
             && (is_memory_like(&opts.path) || !io.supports_shared_wal_coordination())
         {
             db_opts = db_opts.with_multiprocess_wal(false);
+        }
+        // An immutable attach has no writer to coordinate with, whatever the
+        // main database does.
+        if opts.immutable {
+            db_opts = db_opts.with_multiprocess_wal(false).with_immutable(true);
         }
         let db = Database::open(
             io.clone(),
