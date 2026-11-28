@@ -86,5 +86,5 @@ test join-probe-with-short-stat1-does-not-use-default-rows {
     SELECT sp.v FROM so JOIN sp ON sp.a = so.a WHERE sp.b = 7;
 }
 expect pattern {
-    (?s)"detail":"SEARCH sp USING INDEX sp_ab.*"rows_per_input":1,
+    (?s)"detail":"SEARCH sp USING INDEX sp_ab.*"rows_per_input":0.1,
 }
