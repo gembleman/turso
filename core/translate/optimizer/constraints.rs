@@ -82,6 +82,10 @@ pub struct Constraint {
     /// the lhs_mask contains t2 and t3. Thus, this constraint can only be used if t2 and t3
     /// have already been joined (i.e. are on the left side of the join order relative to t1).
     pub(super) lhs_mask: TableMask,
+    /// Whether the constraining side refers to another table or to an outer query,
+    /// so the seek runs once per row of that table. Without stats the row estimate
+    /// of such a seek is not the one of a constant lookup.
+    pub is_join_probe: bool,
     /// An estimated selectivity factor (0.0 to 1.0) indicating the fraction of rows
     /// expected to satisfy this constraint. Used for cost and cardinality estimation.
     pub(super) selectivity: f64,
@@ -1091,6 +1095,7 @@ pub(super) fn table_constraints_from_where_clause(
                     expr,
                     constraining_expr: None,
                     lhs_mask,
+                    is_join_probe,
                     selectivity,
                     usable: true,
                     outer_join_compatible: can_use_before_null_extension(is_op),
@@ -1179,6 +1184,7 @@ pub(super) fn table_constraints_from_where_clause(
                         constraining_expr_is_volatile: rhs_is_volatile,
                     });
                 }
+                    is_join_probe: false,
             }
         }
 
@@ -1258,6 +1264,7 @@ pub(super) fn table_constraints_from_where_clause(
                         expr: None,
                         constraining_expr: None,
                         lhs_mask: TableMask::default(), // non-correlated = no dependencies
+                        is_join_probe: false,
                         selectivity,
                         usable: false, // IN uses a separate seek path (consider_in_list_seek)
                         outer_join_compatible: can_use_before_null_extension(false),
@@ -2539,6 +2546,7 @@ impl AccessMethodSearch<'_, '_> {
         let table_column = table_col_pos.and_then(|pos| table_reference.table.columns().get(pos));
         let lhs_mask = table_mask_from_expr(constraining_expr, table_references, subqueries)
             .unwrap_or_else(|_| TableMask::default());
+        let is_join_probe = !lhs_mask.is_empty();
         let selectivity = estimate_constraint_selectivity(
             schema,
             table_reference,
@@ -2548,7 +2556,7 @@ impl AccessMethodSearch<'_, '_> {
             best_index.as_deref(),
             params,
             is_rowid,
-            !lhs_mask.is_empty(),
+            is_join_probe,
         );
 
         let is_volatile = expr_is_volatile(constraining_expr, resolver).ok()?;
@@ -2579,6 +2587,7 @@ impl AccessMethodSearch<'_, '_> {
             expr: None,
             constraining_expr: stored_constraining_expr,
             lhs_mask,
+            is_join_probe,
             selectivity,
             usable: true,
             outer_join_compatible: true,
