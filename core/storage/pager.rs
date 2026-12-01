@@ -1382,6 +1382,9 @@ enum CheckpointPhase {
         clear_page_cache: bool,
         max_frame: u64,
     },
+    /// Start a new WAL generation (only for RESTART and TRUNCATE checkpoint modes).
+    /// This must happen AFTER SyncDbFile: the restart makes the old WAL frames invalid.
+    RestartLog { clear_page_cache: bool },
     /// Truncate the WAL file after DB file is safely synced (only for TRUNCATE checkpoint mode).
     /// This must happen AFTER SyncDbFile to ensure data durability.
     TruncateWalFile { clear_page_cache: bool },
@@ -5277,12 +5280,7 @@ impl Pager {
         let state = self.checkpoint_state.read();
         let result = state.result.as_ref().expect("result should be set");
         let mode = state.mode.expect("mode should be set");
-        if result.wal_checkpoint_backfilled > 0
-            && !matches!(
-                mode,
-                CheckpointMode::Restart | CheckpointMode::Truncate { .. }
-            )
-        {
+        if result.wal_checkpoint_backfilled > 0 {
             // if we are using a custom codec, then we might have to read the whole page 1 so that
             // it can be decoded. Otherwise reading the header is enough.
             let read_page = self.io_ctx.read().has_codec_transform();
@@ -5302,11 +5300,7 @@ impl Pager {
                 },
             };
         }
-        if matches!(mode, CheckpointMode::Truncate { .. }) {
-            CheckpointPhase::TruncateWalFile { clear_page_cache }
-        } else {
-            CheckpointPhase::Finalize { clear_page_cache }
-        }
+        phase_after_durable_backfill(mode, clear_page_cache)
     }
 
     #[instrument(skip_all, level = Level::DEBUG, name = "pager_checkpoint",)]
@@ -5400,7 +5394,7 @@ impl Pager {
                     } else if res.wal_checkpoint_backfilled == 0
                         || sync_mode == crate::SyncMode::Off
                     {
-                        state.phase = CheckpointPhase::Finalize { clear_page_cache };
+                        state.phase = phase_after_durable_backfill(mode, clear_page_cache);
                     } else {
                         state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                     }
@@ -5429,10 +5423,10 @@ impl Pager {
                             .as_ref()
                             .is_some_and(|r| r.wal_checkpoint_backfilled > 0 || r.db_truncate_sent);
                         if self.truncate_needs_db_sync(sync_mode, wrote_db) {
-                            // Sync DB first, then SyncDbFile will transition to TruncateWalFile
+                            // Sync DB first, then SyncDbFile will transition to RestartLog
                             state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                         } else {
-                            state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
+                            state.phase = CheckpointPhase::RestartLog { clear_page_cache };
                         }
                         continue;
                     }
@@ -5455,7 +5449,7 @@ impl Pager {
                                 state.phase = if self.truncate_needs_db_sync(sync_mode, wrote_db) {
                                     CheckpointPhase::SyncDbFile { clear_page_cache }
                                 } else {
-                                    CheckpointPhase::TruncateWalFile { clear_page_cache }
+                                    CheckpointPhase::RestartLog { clear_page_cache }
                                 };
                                 continue;
                             }
@@ -5493,10 +5487,10 @@ impl Pager {
                             .as_ref()
                             .is_some_and(|r| r.wal_checkpoint_backfilled > 0 || r.db_truncate_sent);
                         if self.truncate_needs_db_sync(sync_mode, wrote_db) {
-                            // Sync DB first, then SyncDbFile will transition to TruncateWalFile
+                            // Sync DB first, then SyncDbFile will transition to RestartLog
                             state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                         } else {
-                            state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
+                            state.phase = CheckpointPhase::RestartLog { clear_page_cache };
                         }
                         continue;
                     }
@@ -5678,16 +5672,30 @@ impl Pager {
                         );
                     }
                     wal.publish_backfill(max_frame);
-                    let next_phase = {
-                        let state = self.checkpoint_state.read();
-                        if matches!(state.mode, Some(CheckpointMode::Truncate { .. })) {
-                            CheckpointPhase::TruncateWalFile { clear_page_cache }
-                        } else {
-                            CheckpointPhase::Finalize { clear_page_cache }
-                        }
-                    };
-                    self.checkpoint_state.write().phase = next_phase;
+                    let mode = self
+                        .checkpoint_state
+                        .read()
+                        .mode
+                        .expect("mode should be set");
+                    self.checkpoint_state.write().phase =
+                        phase_after_durable_backfill(mode, clear_page_cache);
                     continue;
+                }
+                CheckpointPhase::RestartLog { clear_page_cache } => {
+                    let mut state = self.checkpoint_state.write();
+                    let mode = state.mode.expect("mode should be set");
+                    turso_assert!(
+                        mode.should_restart_log(),
+                        "mode should be restart or truncate in CheckpointPhase::RestartLog"
+                    );
+                    wal.restart_log_after_checkpoint(
+                        state.result.as_ref().expect("result should be set"),
+                    )?;
+                    state.phase = if matches!(mode, CheckpointMode::Truncate { .. }) {
+                        CheckpointPhase::TruncateWalFile { clear_page_cache }
+                    } else {
+                        CheckpointPhase::Finalize { clear_page_cache }
+                    };
                 }
                 CheckpointPhase::TruncateWalFile { clear_page_cache } => {
                     // Truncate WAL file after DB is safely synced - this ensures data durability.
@@ -6638,6 +6646,16 @@ impl Pager {
     /// pager, which is then used to set it on the IOContext.
     pub(crate) fn enable_encryption(&self, enable: bool) {
         self.enable_encryption.store(enable, Ordering::SeqCst);
+    }
+}
+
+/// The checkpoint phase that comes after the backfilled pages are durable in the
+/// DB file (or after the DB sync is skipped).
+fn phase_after_durable_backfill(mode: CheckpointMode, clear_page_cache: bool) -> CheckpointPhase {
+    if mode.should_restart_log() {
+        CheckpointPhase::RestartLog { clear_page_cache }
+    } else {
+        CheckpointPhase::Finalize { clear_page_cache }
     }
 }
 
