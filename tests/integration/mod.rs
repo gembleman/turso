@@ -11,6 +11,7 @@ mod blob_io;
 mod btree_cursor_api;
 mod checkpoint_crash_atomicity;
 mod checkpoint_read_failure;
+mod checkpoint_restart_fsync_failure;
 mod checkpoint_stale_page_size;
 mod checkpoint_write_failure;
 mod common;
