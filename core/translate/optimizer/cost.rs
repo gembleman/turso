@@ -381,7 +381,7 @@ pub(crate) fn estimate_rows_per_seek(
                 ctx.stats,
                 ctx.rhs_table.namespace.id,
                 ctx.rhs_table.table.name(),
-                &index.name,
+                index.name.as_str(),
             )
             .is_some()
         })
@@ -665,7 +665,7 @@ fn estimate_rows_from_analyze_stats(
         ctx.stats,
         ctx.rhs_table.namespace.id,
         ctx.rhs_table.table.name(),
-        &index.name,
+        index.name.as_str(),
     )?;
 
     if eq_prefix_len <= idx_stats.avg_rows_per_distinct_prefix.len() {
@@ -840,6 +840,7 @@ mod tests {
             comparison_affinity: None,
             null_matching,
             collation: None,
+            constraining_expr_changes_within_statement: false,
         }
     }
 

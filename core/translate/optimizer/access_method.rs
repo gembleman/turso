@@ -823,8 +823,8 @@ pub(super) fn choose_best_in_seek_candidate(
                     index_stat(
                         analyze_stats,
                         rhs_table.namespace.id,
-                        rhs_table.table.get_name(),
-                        &index.name,
+                        rhs_table.table.name(),
+                        index.name.as_str(),
                     )
                     .is_none()
                 });
@@ -1111,6 +1111,7 @@ fn find_best_access_method_for_btree<'a>(
                     iter_dir,
                     best.index.as_deref(),
                     &best.constraint_refs,
+                    &rhs_constraints.constraints,
                     order_target,
                     0,
                     schema,
