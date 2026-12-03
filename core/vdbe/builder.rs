@@ -2827,13 +2827,13 @@ impl ProgramBuilder {
             && self.may_abort();
 
         let mut stats_write_dbs = std::mem::take(&mut self.stats_write_dbs);
-        for (insn, _) in &self.insns {
+        for insn in &self.insns {
             let Insn::OpenWrite { cursor_id, db, .. } = insn else {
                 continue;
             };
             let writes_stats = match &self.cursor_ref[*cursor_id].1 {
-                CursorType::BTreeTable(table) => crate::stats::is_stats_table(&table.name),
-                CursorType::BTreeIndex(index) => crate::stats::is_stats_table(&index.table_name),
+                CursorType::BTreeTable(table) => crate::stats::is_stats_table(table.name.as_str()),
+                CursorType::BTreeIndex(index) => crate::stats::is_stats_table(index.table_name.as_str()),
                 _ => false,
             };
             if writes_stats && *db != crate::TEMP_DB_ID && !stats_write_dbs.contains(db) {
