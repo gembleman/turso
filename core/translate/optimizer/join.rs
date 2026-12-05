@@ -51,6 +51,9 @@ use crate::{
 /// and the access method search read them from here.
 pub(crate) struct JoinPlanningContext<'a> {
     pub maybe_order_target: Option<&'a OrderTarget>,
+    /// Rows the read must produce before the query stops, when the read
+    /// gives the final order and nothing between it and LIMIT drops rows.
+    pub limit_rows: Option<f64>,
     /// Stop growing a join plan after it costs more than another query form.
     pub cost_limit: Option<Cost>,
     /// Whether this table read may build an automatic index.
@@ -1396,6 +1399,7 @@ pub fn compute_best_join_order<'a>(
         initial_input_cardinality,
         JoinPlanningContext {
             maybe_order_target,
+            limit_rows: None,
             cost_limit: None,
             allow_automatic_index: resolver.automatic_index,
             resolver,

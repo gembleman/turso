@@ -1,6 +1,6 @@
 use crate::ast;
 use crate::namespace::NamespaceId;
-use crate::schema::ident::{Ident, SqliteIdentRules};
+use crate::schema::ident::Ident;
 use crate::schema::Index;
 use crate::stats::{AnalyzeStats, IndexStat};
 use crate::sync::Arc;
@@ -169,6 +169,27 @@ pub(super) fn estimate_ephemeral_index_build_cost(
 
 pub(super) fn estimate_sort_cpu_cost(row_count: f64, params: &CostModelParams) -> Cost {
     Cost(row_count * row_count.max(1.0).log2() * params.sort_cpu_per_row)
+}
+
+/// Lower the cost of an ordered read that stops after `limit_rows` rows.
+///
+/// A filter that the read does not consume drops rows after the read has paid
+/// for them. The read passes `unconsumed_selectivity` of the rows, so it reads
+/// about `limit_rows / unconsumed_selectivity` rows before it stops, and never
+/// more than `scanned_rows`. The cost never falls below one descent of the tree.
+pub(super) fn estimate_limit_stopped_cost(
+    cost: Cost,
+    scanned_rows: f64,
+    unconsumed_selectivity: f64,
+    limit_rows: f64,
+    tree_depth: f64,
+) -> Cost {
+    if scanned_rows <= 0.0 {
+        return cost;
+    }
+    let rows_read = (limit_rows / unconsumed_selectivity.max(f64::EPSILON)).min(scanned_rows);
+    let read_fraction = rows_read / scanned_rows;
+    Cost((cost.0 * read_fraction).max(tree_depth.min(cost.0)))
 }
 
 /// Estimate how many B-tree levels an index search reads.
@@ -795,6 +816,7 @@ pub(super) fn estimate_seek_cost(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::ident::SqliteIdentRules;
     use crate::translate::optimizer::constraints::BinaryExprSide;
     use crate::translate::optimizer::cost_params::DEFAULT_PARAMS;
     use crate::translate::planner::TableMask;
