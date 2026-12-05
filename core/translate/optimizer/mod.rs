@@ -1362,6 +1362,39 @@ fn simplify_select_plan_form(plan: &mut SelectPlan, resolver: &Resolver) -> Resu
     Ok(())
 }
 
+/// The row count of a literal non-negative LIMIT or OFFSET value.
+/// A negative LIMIT means "no limit" in SQLite, so it gives `None`.
+fn literal_limit_rows(limit: &Expr) -> Option<f64> {
+    match crate::util::parse_signed_number(limit).ok()? {
+        crate::types::Value::Numeric(Numeric::Integer(value)) if value >= 0 => Some(value as f64),
+        crate::types::Value::Numeric(Numeric::Float(value)) => {
+            let value: f64 = value.into();
+            (value >= 0.0).then_some(value)
+        }
+        _ => None,
+    }
+}
+
+/// The rows that an ORDER BY read must produce before the query stops: the
+/// literal LIMIT plus OFFSET. `None` when the read cannot stop early, or when
+/// the count is not a literal. Every row must reach LIMIT unchanged, so
+/// aggregates, DISTINCT, GROUP BY and window functions give `None`.
+fn ordered_read_limit_rows(plan: &SelectPlan) -> Option<f64> {
+    if plan.distinctness.is_distinct()
+        || !plan.aggregates.is_empty()
+        || plan.group_by.is_some()
+        || plan.window.is_some()
+    {
+        return None;
+    }
+    let limit = literal_limit_rows(plan.limit.as_deref()?)?;
+    let offset = match plan.offset.as_deref() {
+        Some(offset) => literal_limit_rows(offset)?,
+        None => 0.0,
+    };
+    Some(limit + offset)
+}
+
 /// Chooses the table reads for one version of a query after its FROM clause
 /// subqueries are optimized, plans its correlated subqueries, and sets its
 /// estimates.
@@ -1394,6 +1427,7 @@ fn choose_select_table_plan(
 
     plan.simple_aggregate = detect_simple_aggregate(plan, resolver)?;
     let distinct_on_order_by = order_by_of_distinct_on(plan);
+    let limit_rows = ordered_read_limit_rows(plan);
     let mut table_plan = find_table_access_plan(
         schema,
         resolver,
@@ -1412,6 +1446,7 @@ fn choose_select_table_plan(
         // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
         // comes between.
         !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
+        limit_rows,
     )?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);
 
@@ -1437,32 +1472,14 @@ fn choose_select_table_plan(
         let mut rows = rows_before_limit;
         // Clamp to LIMIT when it's a literal non-negative number.
         // Negative LIMIT means "no limit" in SQLite, so we skip those.
-        if let Some(limit) = &plan.limit {
-            if let Ok(value) = crate::util::parse_signed_number(limit) {
-                let limit_rows = match value {
-                    crate::types::Value::Numeric(Numeric::Integer(value)) if value >= 0 => {
-                        Some(value as f64)
-                    }
-                    crate::types::Value::Numeric(Numeric::Float(value)) => {
-                        let value: f64 = value.into();
-                        if value >= 0.0 {
-                            Some(value)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(limit_rows) = limit_rows {
-                    rows = rows.min(limit_rows);
-                    if rows_before_limit > 0.0 {
-                        // These call counts cover the full result. LIMIT only
-                        // needs the same share of those calls.
-                        let call_scale = (rows / rows_before_limit).min(1.0);
-                        for estimate in &mut subquery_calls {
-                            estimate.calls *= call_scale;
-                        }
-                    }
+        if let Some(limit_rows) = plan.limit.as_deref().and_then(literal_limit_rows) {
+            rows = rows.min(limit_rows);
+            if rows_before_limit > 0.0 {
+                // These call counts cover the full result. LIMIT only
+                // needs the same share of those calls.
+                let call_scale = (rows / rows_before_limit).min(1.0);
+                for estimate in &mut subquery_calls {
+                    estimate.calls *= call_scale;
                 }
             }
         }
@@ -2801,6 +2818,7 @@ fn optimize_table_access(
         initial_input_cardinality,
         None,
         true,
+        None,
     )?
     else {
         return Ok(None);
@@ -2834,6 +2852,7 @@ fn find_table_access_plan(
     initial_input_cardinality: f64,
     cost_limit: Option<Cost>,
     rows_pass_through: bool,
+    limit_rows: Option<f64>,
 ) -> Result<Option<TableAccessPlan>> {
     // When optimizer_params feature is enabled, use lazily-loaded params (cached process-wide).
     // Otherwise, use the compile-time static for zero overhead.
@@ -3042,8 +3061,16 @@ fn find_table_access_plan(
         &mut constraints_per_table,
     )?;
 
+    // The read stops early only for a single table that gives the final order.
+    let limit_rows = limit_rows.filter(|_| {
+        is_single_table
+            && maybe_order_target.as_ref().is_some_and(|order_target| {
+                order_target.purpose == OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order)
+            })
+    });
     let planning_context = JoinPlanningContext {
         maybe_order_target: maybe_order_target.as_ref(),
+        limit_rows,
         cost_limit,
         allow_automatic_index: resolver.automatic_index,
         resolver,
@@ -3266,6 +3293,7 @@ fn plan_unmatched_right_rows(
         let search = AccessMethodSearch {
             planning_context: &JoinPlanningContext {
                 maybe_order_target: None,
+                limit_rows: None,
                 cost_limit: None,
                 // In SQLite, `WHERE_RIGHT_JOIN` mode disables automatic indexes.
                 allow_automatic_index: false,

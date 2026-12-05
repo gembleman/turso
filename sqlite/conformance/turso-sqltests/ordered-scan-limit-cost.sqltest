@@ -1,0 +1,178 @@
+@database :memory:
+
+# Without statistics, an index that gives the ORDER BY order must not win only
+# because the sort of the whole table is expensive. The sort handles the rows
+# that pass the WHERE terms, so a seek on an equality term with a sort after it
+# beats a scan of the ordering index that reads the whole table to filter. The
+# result must not depend on which index the planner meets first, so the same
+# queries run on three schemas: the primary key index before the work index,
+# a unique index created before it, and a unique index created after it.
+# An ordered scan still wins when no term filters the rows, or when LIMIT stops
+# it after the few rows that the weak filter drops.
+
+setup pk_first {
+    CREATE TABLE m1 (work_id INTEGER, source TEXT, item_id INTEGER, item_ref TEXT, language TEXT, dead INTEGER, PRIMARY KEY (source, item_id, item_ref));
+    CREATE INDEX m1_work ON m1 (work_id, language);
+    INSERT INTO m1 VALUES (1, 'a', 1, '', 'ko', 0), (1, 'a', 2, '', 'ja', 0), (2, 'b', 1, '', 'ko', 1);
+}
+
+setup unique_then_work {
+    CREATE TABLE m2 (work_id INTEGER, source TEXT, item_id INTEGER, item_ref TEXT, language TEXT, dead INTEGER);
+    CREATE UNIQUE INDEX m2_key ON m2 (source, item_id, item_ref);
+    CREATE INDEX m2_work ON m2 (work_id, language);
+    INSERT INTO m2 VALUES (1, 'a', 1, '', 'ko', 0), (1, 'a', 2, '', 'ja', 0), (2, 'b', 1, '', 'ko', 1);
+}
+
+setup work_then_unique {
+    CREATE TABLE m3 (work_id INTEGER, source TEXT, item_id INTEGER, item_ref TEXT, language TEXT, dead INTEGER);
+    CREATE INDEX m3_work ON m3 (work_id, language);
+    CREATE UNIQUE INDEX m3_key ON m3 (source, item_id, item_ref);
+    INSERT INTO m3 VALUES (1, 'a', 1, '', 'ko', 0), (1, 'a', 2, '', 'ja', 0), (2, 'b', 1, '', 'ko', 1);
+}
+
+@setup pk_first
+test pk-first-equality-term-without-limit-seeks-the-work-index {
+    EXPLAIN QUERY PLAN SELECT source FROM m1 WHERE work_id = 1 ORDER BY source, item_id, item_ref;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH m1 USING INDEX m1_work \(work_id=\?\)
+}
+
+@setup pk_first
+test pk-first-equality-term-with-limit-seeks-the-work-index {
+    EXPLAIN QUERY PLAN SELECT source FROM m1 WHERE work_id = 1 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH m1 USING INDEX m1_work \(work_id=\?\)
+}
+
+@setup pk_first
+test pk-first-ordering-index-scan-without-where-keeps-the-order {
+    EXPLAIN QUERY PLAN SELECT source FROM m1 ORDER BY source, item_id, item_ref;
+}
+expect pattern {
+    \d+\|0\|0\|SCAN m1 USING (?:COVERING )?INDEX sqlite_autoindex_m1_1
+}
+
+@setup pk_first
+test pk-first-ordering-index-scan-with-limit-keeps-the-order {
+    EXPLAIN QUERY PLAN SELECT source FROM m1 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect pattern {
+    \d+\|0\|0\|SCAN m1 USING (?:COVERING )?INDEX sqlite_autoindex_m1_1
+}
+
+@setup pk_first
+test pk-first-weak-filter-with-limit-keeps-the-ordering-index-scan {
+    EXPLAIN QUERY PLAN SELECT source FROM m1 WHERE dead = 0 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect pattern {
+    \d+\|0\|0\|SCAN m1 USING (?:COVERING )?INDEX sqlite_autoindex_m1_1
+}
+
+@setup pk_first
+test pk-first-seek-and-ordering-scan-return-the-same-rows {
+    SELECT source, item_id FROM m1 WHERE work_id = 1 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect {
+    a|1
+    a|2
+}
+
+@setup unique_then_work
+test unique-then-work-equality-term-without-limit-seeks-the-work-index {
+    EXPLAIN QUERY PLAN SELECT source FROM m2 WHERE work_id = 1 ORDER BY source, item_id, item_ref;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH m2 USING INDEX m2_work \(work_id=\?\)
+}
+
+@setup unique_then_work
+test unique-then-work-equality-term-with-limit-seeks-the-work-index {
+    EXPLAIN QUERY PLAN SELECT source FROM m2 WHERE work_id = 1 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH m2 USING INDEX m2_work \(work_id=\?\)
+}
+
+@setup unique_then_work
+test unique-then-work-ordering-index-scan-without-where-keeps-the-order {
+    EXPLAIN QUERY PLAN SELECT source FROM m2 ORDER BY source, item_id, item_ref;
+}
+expect pattern {
+    \d+\|0\|0\|SCAN m2 USING (?:COVERING )?INDEX m2_key
+}
+
+@setup unique_then_work
+test unique-then-work-ordering-index-scan-with-limit-keeps-the-order {
+    EXPLAIN QUERY PLAN SELECT source FROM m2 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect pattern {
+    \d+\|0\|0\|SCAN m2 USING (?:COVERING )?INDEX m2_key
+}
+
+@setup unique_then_work
+test unique-then-work-weak-filter-with-limit-keeps-the-ordering-index-scan {
+    EXPLAIN QUERY PLAN SELECT source FROM m2 WHERE dead = 0 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect pattern {
+    \d+\|0\|0\|SCAN m2 USING (?:COVERING )?INDEX m2_key
+}
+
+@setup unique_then_work
+test unique-then-work-seek-and-ordering-scan-return-the-same-rows {
+    SELECT source, item_id FROM m2 WHERE work_id = 1 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect {
+    a|1
+    a|2
+}
+
+@setup work_then_unique
+test work-then-unique-equality-term-without-limit-seeks-the-work-index {
+    EXPLAIN QUERY PLAN SELECT source FROM m3 WHERE work_id = 1 ORDER BY source, item_id, item_ref;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH m3 USING INDEX m3_work \(work_id=\?\)
+}
+
+@setup work_then_unique
+test work-then-unique-equality-term-with-limit-seeks-the-work-index {
+    EXPLAIN QUERY PLAN SELECT source FROM m3 WHERE work_id = 1 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH m3 USING INDEX m3_work \(work_id=\?\)
+}
+
+@setup work_then_unique
+test work-then-unique-ordering-index-scan-without-where-keeps-the-order {
+    EXPLAIN QUERY PLAN SELECT source FROM m3 ORDER BY source, item_id, item_ref;
+}
+expect pattern {
+    \d+\|0\|0\|SCAN m3 USING (?:COVERING )?INDEX m3_key
+}
+
+@setup work_then_unique
+test work-then-unique-ordering-index-scan-with-limit-keeps-the-order {
+    EXPLAIN QUERY PLAN SELECT source FROM m3 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect pattern {
+    \d+\|0\|0\|SCAN m3 USING (?:COVERING )?INDEX m3_key
+}
+
+@setup work_then_unique
+test work-then-unique-weak-filter-with-limit-keeps-the-ordering-index-scan {
+    EXPLAIN QUERY PLAN SELECT source FROM m3 WHERE dead = 0 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect pattern {
+    \d+\|0\|0\|SCAN m3 USING (?:COVERING )?INDEX m3_key
+}
+
+@setup work_then_unique
+test work-then-unique-seek-and-ordering-scan-return-the-same-rows {
+    SELECT source, item_id FROM m3 WHERE work_id = 1 ORDER BY source, item_id, item_ref LIMIT 10;
+}
+expect {
+    a|1
+    a|2
+}
