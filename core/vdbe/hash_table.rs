@@ -1878,7 +1878,12 @@ impl SpillState {
             if partition.state == PartitionState::Loaded {
                 partition.unload();
             }
-            partition.add_chunk(file_offset, meta.data_size, meta.num_entries, meta.mem_freed)?;
+            partition.add_chunk(
+                file_offset,
+                meta.data_size,
+                meta.num_entries,
+                meta.mem_freed,
+            )?;
             on_chunk(partition);
             partition.io_state.set(SpillIOState::WaitingForWrite);
             io_states.try_push(partition.io_state.clone())?;
@@ -3181,25 +3186,26 @@ impl HashTable {
     ) -> Result<Option<Completion>> {
         let use_small_distinct_entries = self.aggregate_distinct.is_some();
         let spill_state = self.spill_state.as_mut().expect("Spill state must exist");
-        let Some((completion, mem_freed)) = spill_state.spill(partition_indices, use_small_distinct_entries, |partition| {
-            if let Some(metrics) = metrics.as_deref_mut() {
-                let chunk_size = partition
-                    .chunks
-                    .last()
-                    .expect("chunk was just added")
-                    .size_bytes;
-                metrics.spill_bytes_written = metrics
-                    .spill_bytes_written
-                    .saturating_add(chunk_size as u64);
-                metrics.spill_chunks = metrics.spill_chunks.saturating_add(1);
-                metrics.spill_max_chunks_per_partition = metrics
-                    .spill_max_chunks_per_partition
-                    .max(partition.chunks.len() as u64);
-                metrics.spill_max_partition_bytes = metrics
-                    .spill_max_partition_bytes
-                    .max(partition.total_size_bytes() as u64);
-            }
-        })?
+        let Some((completion, mem_freed)) =
+            spill_state.spill(partition_indices, use_small_distinct_entries, |partition| {
+                if let Some(metrics) = metrics.as_deref_mut() {
+                    let chunk_size = partition
+                        .chunks
+                        .last()
+                        .expect("chunk was just added")
+                        .size_bytes;
+                    metrics.spill_bytes_written = metrics
+                        .spill_bytes_written
+                        .saturating_add(chunk_size as u64);
+                    metrics.spill_chunks = metrics.spill_chunks.saturating_add(1);
+                    metrics.spill_max_chunks_per_partition = metrics
+                        .spill_max_chunks_per_partition
+                        .max(partition.chunks.len() as u64);
+                    metrics.spill_max_partition_bytes = metrics
+                        .spill_max_partition_bytes
+                        .max(partition.total_size_bytes() as u64);
+                }
+            })?
         else {
             return Ok(None);
         };
@@ -4521,19 +4527,21 @@ impl HashTable {
             .as_mut()
             .expect("probe spill state must exist");
         let Some((completion, mem_freed)) =
-            probe_state.spill.spill(&[partition_idx], false, |partition| {
-                if let Some(metrics) = metrics.as_deref_mut() {
-                    let chunk_size = partition
-                        .chunks
-                        .last()
-                        .expect("chunk was just added")
-                        .size_bytes;
-                    metrics.probe_spill_bytes_written = metrics
-                        .probe_spill_bytes_written
-                        .saturating_add(chunk_size as u64);
-                    metrics.probe_spill_chunks = metrics.probe_spill_chunks.saturating_add(1);
-                }
-            })?
+            probe_state
+                .spill
+                .spill(&[partition_idx], false, |partition| {
+                    if let Some(metrics) = metrics.as_deref_mut() {
+                        let chunk_size = partition
+                            .chunks
+                            .last()
+                            .expect("chunk was just added")
+                            .size_bytes;
+                        metrics.probe_spill_bytes_written = metrics
+                            .probe_spill_bytes_written
+                            .saturating_add(chunk_size as u64);
+                        metrics.probe_spill_chunks = metrics.probe_spill_chunks.saturating_add(1);
+                    }
+                })?
         else {
             return Ok(None);
         };
@@ -5013,7 +5021,9 @@ impl HashTable {
                 let buffered = self
                     .probe_spill_state
                     .as_ref()
-                    .and_then(|probe_state| probe_state.spill.partition_buffers.get(split.parent_idx))
+                    .and_then(|probe_state| {
+                        probe_state.spill.partition_buffers.get(split.parent_idx)
+                    })
                     .filter(|buffer| !buffer.is_empty());
                 if let Some(buffer) = buffered {
                     let mut entries: Vec<HashEntry> =
