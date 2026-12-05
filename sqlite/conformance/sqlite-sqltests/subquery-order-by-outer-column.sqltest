@@ -1,10 +1,10 @@
 @database :memory:
 
-# SQLite binds the ORDER BY and the GROUP BY of a query without the
-# enclosing queries (resolve.c, resolveSelectStep: "The ORDER BY and GROUP BY
-# clauses may not refer to terms in outer queries"). A subquery's ORDER BY or
-# GROUP BY that names a column of an enclosing query is an error. PostgreSQL
-# accepts it. A result alias or a column number names a result column, which
+# SQLite binds the ORDER BY and the GROUP BY of a subquery with the enclosing
+# queries, as it binds the WHERE. The comment in resolve.c, "The ORDER BY and
+# GROUP BY clauses may not refer to terms in outer queries", does not stop a
+# term from naming a column of an enclosing query. PostgreSQL accepts these
+# queries too. A result alias or a column number names a result column, which
 # can read the enclosing queries.
 
 setup outer-and-inner {
@@ -15,43 +15,52 @@ setup outer-and-inner {
 }
 
 @setup outer-and-inner
-test scalar-subquery-order-by-outer-column-is-an-error {
-    SELECT (SELECT c FROM u ORDER BY t.a) FROM t;
+test scalar-subquery-order-by-outer-column {
+    SELECT t.a, (SELECT c FROM u ORDER BY CASE t.a WHEN 1 THEN c ELSE -c END LIMIT 1) FROM t ORDER BY 1;
 }
-expect error {
-    no such column: t.a
-}
-
-@setup outer-and-inner
-test scalar-subquery-order-by-unqualified-outer-column-is-an-error {
-    SELECT (SELECT c FROM u ORDER BY a) FROM t;
-}
-expect error {
-    no such column: a
+expect {
+    1|10
+    2|20
+    3|20
 }
 
 @setup outer-and-inner
-test subquery-in-a-subquery-order-by-cannot-read-the-outer-query {
-    SELECT (SELECT c FROM u ORDER BY 1 + (SELECT t.a)) FROM t;
+test scalar-subquery-order-by-unqualified-outer-column {
+    SELECT a, (SELECT c FROM u ORDER BY CASE a WHEN 1 THEN c ELSE -c END LIMIT 1) FROM t ORDER BY 1;
 }
-expect error {
-    no such column: t.a
+expect {
+    1|10
+    2|20
+    3|20
 }
 
 @setup outer-and-inner
-test exists-order-by-aggregate-of-an-outer-column-is-an-error {
+test subquery-in-a-subquery-order-by-reads-the-outer-query {
+    SELECT a, (SELECT c FROM u ORDER BY (SELECT CASE t.a WHEN 1 THEN c ELSE -c END) LIMIT 1) FROM t ORDER BY 1;
+}
+expect {
+    1|10
+    2|20
+    3|20
+}
+
+@setup outer-and-inner
+test exists-order-by-aggregate-of-an-outer-column {
     SELECT a FROM t WHERE EXISTS (SELECT c FROM u ORDER BY sum(t.a));
 }
-expect error {
-    no such column: t.a
+expect {
+    1
+    2
+    3
 }
 
 @setup outer-and-inner
-test in-subquery-order-by-outer-column-is-an-error {
-    SELECT a FROM t WHERE a IN (SELECT c FROM u ORDER BY t.a);
+test in-subquery-order-by-outer-column {
+    SELECT a FROM t WHERE 20 IN (SELECT c FROM u ORDER BY CASE t.a WHEN 1 THEN c ELSE -c END LIMIT 1);
 }
-expect error {
-    no such column: t.a
+expect {
+    2
+    3
 }
 
 # The ORDER BY can still read a result column of its own query that reads
@@ -83,11 +92,13 @@ expect {
 }
 
 @setup outer-and-inner
-test subquery-group-by-outer-column-is-an-error {
-    SELECT (SELECT count(*) FROM u GROUP BY t.a) FROM t;
+test subquery-group-by-outer-column {
+    SELECT a, (SELECT count(*) FROM u GROUP BY t.a) FROM t ORDER BY 1;
 }
-expect error {
-    no such column: t.a
+expect {
+    1|2
+    2|2
+    3|2
 }
 
 @setup outer-and-inner
@@ -115,5 +126,5 @@ test exists-group-by-aggregate-of-an-outer-column-is-an-error {
     SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u GROUP BY sum(t.a));
 }
 expect error {
-    no such column: t.a
+    misuse of aggregate: sum()
 }
