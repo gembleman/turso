@@ -374,7 +374,7 @@ SELECT * FROM products
 WHERE price > (SELECT AVG(price) FROM products);
 ```
 
-The `ORDER BY` of a subquery cannot name a column of an outer query, as in SQLite. It can name a result column of the subquery, and that result column can read an outer column:
+The `ORDER BY` and `GROUP BY` of a subquery can name a column of an outer query, as in SQLite. They can also name a result column of the subquery, and that result column can read an outer column:
 
 ```sql
 SELECT k,
