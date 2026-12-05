@@ -788,13 +788,13 @@ expect error {
     misuse of aggregate: sum()
 }
 
-# A subquery's ORDER BY cannot name a column of an enclosing query.
+# A subquery's ORDER BY can name an aggregate of an enclosing query's column.
 @setup one-row-in-u
-test exists-order-by-aggregate-of-an-outer-column-is-an-error {
+test exists-order-by-sums-an-outer-column {
     SELECT count(EXISTS(SELECT 1 FROM u ORDER BY sum(t.a))) FROM t;
 }
-expect error {
-    no such column: t.a
+expect {
+    2
 }
 
 # Only an aggregate query computes the aggregates of its ORDER BY.
