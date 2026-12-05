@@ -420,6 +420,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             lhs_mask,
             rhs_idx,
             None,
+            None,
             self.schema,
             self.available_indexes,
             analyze_stats,

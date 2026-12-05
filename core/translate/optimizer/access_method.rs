@@ -46,8 +46,9 @@ use super::{
     },
     cost::{
         estimate_btree_depth, estimate_cost_for_scan_or_seek, estimate_ephemeral_index_build_cost,
-        estimate_index_cost, estimate_rows_per_in_seek_value, estimate_rows_per_seek,
-        estimate_scan_cost, estimate_sort_cpu_cost, AnalyzeCtx, Cost, IndexInfo,
+        estimate_index_cost, estimate_limit_stopped_cost, estimate_rows_per_in_seek_value,
+        estimate_rows_per_seek, estimate_scan_cost, estimate_sort_cpu_cost, AnalyzeCtx, Cost,
+        IndexInfo,
     },
     join::JoinPlanningContext,
     multi_index::{MultiIndexBranchParams, MultiIndexSearch, MultiIndexTableWork},
@@ -269,6 +270,7 @@ pub(super) fn choose_best_btree_candidate(
     lhs_mask: &TableMask,
     rhs_table_idx: usize,
     maybe_order_target: Option<&OrderTarget>,
+    limit_rows: Option<f64>,
     schema: &Schema,
     available_indexes: &AvailableIndexes,
     analyze_stats: &AnalyzeStats,
@@ -310,7 +312,19 @@ pub(super) fn choose_best_btree_candidate(
     // and not when a candidate becomes the best one. `None` means that it is
     // not computed yet.
     let mut best_adjusted_output = Some(f64::MAX);
-    let mut best_is_ordered = false;
+    // A path that does not give the ORDER BY order pays for a sort of the rows
+    // that pass the filters of the query, whatever index it reads. The table
+    // scan that seeds the best choice does not give the order.
+    let unordered_sort_cost = if maybe_order_target.is_some() {
+        let mut rhs_only_mask = TableMask::default();
+        rhs_only_mask.set(rhs_table_idx)?;
+        let sorted_rows =
+            *base_row_count * residual_selectivity(rhs_constraints, &[], &rhs_only_mask)?;
+        estimate_sort_cpu_cost(sorted_rows.max(1.0), params)
+    } else {
+        Cost(0.0)
+    };
+    let mut best_sort_cost = unordered_sort_cost;
 
     // Build a mask for the rhs table itself.
     let mut rhs_table_mask = TableMask::default();
@@ -367,63 +381,60 @@ pub(super) fn choose_best_btree_candidate(
             }),
         };
 
-        let (iter_dir, is_index_ordered, order_satisfiability_bonus) =
-            if let Some(order_target) = maybe_order_target {
-                // Reuse the same index-vs-order matching logic as final plan
-                // validation. Candidate scoring only needs to know whether
-                // this specific access path can emit rows ordered after its seek
-                // key.
-                let consumption = |iter_dir| {
-                    btree_access_order_consumed(
-                        rhs_table,
-                        iter_dir,
-                        candidate.index.as_deref(),
-                        &usable_constraint_refs,
-                        &rhs_constraints.constraints,
-                        order_target,
-                        0,
-                        resolver,
-                    )
-                };
-                let forwards = consumption(IterationDirection::Forwards);
-                let backwards = consumption(IterationDirection::Backwards);
-                let all_same_direction =
-                    forwards.satisfies(order_target, rhs_table.internal_id, || {
-                        unique_key_order_needs_no_lookup(
-                            rhs_table,
-                            candidate.index.as_deref(),
-                            order_target,
-                            forwards.consumed,
-                        )
-                    });
-                let all_opposite_direction =
-                    backwards.satisfies(order_target, rhs_table.internal_id, || {
-                        unique_key_order_needs_no_lookup(
-                            rhs_table,
-                            candidate.index.as_deref(),
-                            order_target,
-                            backwards.consumed,
-                        )
-                    });
-
-                let satisfies_order = all_same_direction || all_opposite_direction;
-                if satisfies_order {
-                    let sort_cost_saved = estimate_sort_cpu_cost(*base_row_count, params);
-                    (
-                        if all_same_direction {
-                            IterationDirection::Forwards
-                        } else {
-                            IterationDirection::Backwards
-                        },
-                        true,
-                        sort_cost_saved,
-                    )
-                } else {
-                    (IterationDirection::Forwards, false, Cost(0.0))
-                }
-            } else {
-                (IterationDirection::Forwards, false, Cost(0.0))
+        let (iter_dir, is_index_ordered) = if let Some(order_target) = maybe_order_target {
+            // Reuse the same index-vs-order matching logic as final plan
+            // validation. Candidate scoring only needs to know whether
+            // this specific access path can emit rows ordered after its seek
+            // key.
+            let consumption = |iter_dir| {
+                btree_access_order_consumed(
+                    rhs_table,
+                    iter_dir,
+                    candidate.index.as_deref(),
+                    &usable_constraint_refs,
+                    &rhs_constraints.constraints,
+                    order_target,
+                    0,
+                    resolver,
+                )
             };
+            let forwards = consumption(IterationDirection::Forwards);
+            let backwards = consumption(IterationDirection::Backwards);
+            let all_same_direction =
+                forwards.satisfies(order_target, rhs_table.internal_id, || {
+                    unique_key_order_needs_no_lookup(
+                        rhs_table,
+                        candidate.index.as_deref(),
+                        order_target,
+                        forwards.consumed,
+                    )
+                });
+            let all_opposite_direction =
+                backwards.satisfies(order_target, rhs_table.internal_id, || {
+                    unique_key_order_needs_no_lookup(
+                        rhs_table,
+                        candidate.index.as_deref(),
+                        order_target,
+                        backwards.consumed,
+                    )
+                });
+
+            let satisfies_order = all_same_direction || all_opposite_direction;
+            if satisfies_order {
+                (
+                    if all_same_direction {
+                        IterationDirection::Forwards
+                    } else {
+                        IterationDirection::Backwards
+                    },
+                    true,
+                )
+            } else {
+                (IterationDirection::Forwards, false)
+            }
+        } else {
+            (IterationDirection::Forwards, false)
+        };
 
         if index_info.is_none() && !is_index_ordered {
             continue;
@@ -456,7 +467,7 @@ pub(super) fn choose_best_btree_candidate(
             }
             None => base_row_count,
         };
-        let cost = estimate_cost_for_scan_or_seek(
+        let mut cost = estimate_cost_for_scan_or_seek(
             index_info,
             &rhs_constraints.constraints,
             &usable_constraint_refs,
@@ -466,18 +477,38 @@ pub(super) fn choose_best_btree_candidate(
             params,
             Some(&analyze_ctx),
         );
+        if let Some(limit_rows) = limit_rows.filter(|_| is_index_ordered) {
+            // The ordered read stops at LIMIT, but it still reads the rows
+            // that its filters drop before it finds that many.
+            let scanned_rows = match index_info {
+                Some(index_info) => estimate_rows_per_seek(
+                    index_info,
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    RowCountEstimate::AnalyzeStats(*candidate_base_row_count),
+                    Some(&analyze_ctx),
+                ),
+                None => *candidate_base_row_count,
+            };
+            cost = estimate_limit_stopped_cost(
+                cost,
+                scanned_rows,
+                residual_selectivity(rhs_constraints, &usable_constraint_refs, &rhs_table_mask)?,
+                limit_rows,
+                estimate_btree_depth(*candidate_base_row_count, params.rows_per_table_page),
+            );
+        }
 
-        // Only apply the order bonus when this candidate satisfies order but
-        // the current best does not. When both satisfy order, switching saves
-        // no additional sort cost.
-        let effective_bonus = if is_index_ordered && !best_is_ordered {
-            order_satisfiability_bonus
-        } else {
+        // Compare the cost of the read plus the sort that it leaves to do.
+        let candidate_sort_cost = if is_index_ordered {
             Cost(0.0)
+        } else {
+            unordered_sort_cost
         };
-        let adjusted_best = best_cost + effective_bonus;
-        let is_cheaper = cost < adjusted_best;
-        let costs_equal = (cost.0 - adjusted_best.0).abs() < 1e-9;
+        let candidate_total = cost + candidate_sort_cost;
+        let best_total = best_cost + best_sort_cost;
+        let is_cheaper = candidate_total < best_total;
+        let costs_equal = (candidate_total.0 - best_total.0).abs() < 1e-9;
         // The adjusted output only breaks a tie of costs. Most candidates cost
         // more than the best one, and they do not need it.
         if !is_cheaper && !costs_equal {
@@ -505,7 +536,7 @@ pub(super) fn choose_best_btree_candidate(
             }
         };
         best_cost = cost;
-        best_is_ordered = is_index_ordered;
+        best_sort_cost = candidate_sort_cost;
         *best_choice = ChosenBtreeCandidate {
             iter_dir,
             index: candidate.index.clone(),
@@ -1002,6 +1033,7 @@ pub fn find_best_access_method_for_join_order<'a>(
             lhs_mask,
             join_order,
             planning_context.maybe_order_target,
+            planning_context.limit_rows,
             planning_context.allow_automatic_index,
             where_clause,
             ready_where,
@@ -1064,6 +1096,7 @@ fn find_best_access_method_for_btree<'a>(
     lhs_mask: &TableMask,
     join_order: &[JoinOrderMember],
     maybe_order_target: Option<&OrderTarget>,
+    limit_rows: Option<f64>,
     allow_automatic_index: bool,
     where_clause: &'a [WhereTerm],
     ready_where: &[(usize, usize)],
@@ -1086,6 +1119,7 @@ fn find_best_access_method_for_btree<'a>(
         lhs_mask,
         rhs_table_idx,
         maybe_order_target,
+        limit_rows,
         schema,
         available_indexes,
         analyze_stats,
