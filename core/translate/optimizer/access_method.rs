@@ -1114,7 +1114,7 @@ fn find_best_access_method_for_btree<'a>(
                     &rhs_constraints.constraints,
                     order_target,
                     0,
-                    schema,
+                    resolver,
                 )
                 .consumed
                     == order_target.columns.len()
