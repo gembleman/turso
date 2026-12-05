@@ -24,15 +24,17 @@ expect {
     3|7
 }
 
-# In SQLite, the ORDER BY and GROUP BY of a subquery cannot name the queries
-# that enclose it. The tables on the left of a LATERAL subquery are not such a
-# query, but the query around their FROM clause is.
+# The ORDER BY of a subquery can name the query around the FROM clause of the
+# LATERAL subquery.
 @setup data
-test order-by-cannot-name-the-query-around-the-from-clause {
+test order-by-names-the-query-around-the-from-clause {
     SELECT (SELECT s.c FROM t2, LATERAL (SELECT c FROM t3 ORDER BY c * t1.a LIMIT 1) AS s LIMIT 1) FROM t1;
 }
-expect error {
-    no such column: t1.a
+expect {
+    10
+    10
+    10
+    10
 }
 
 # The outer read is in a subquery inside a recursive CTE.

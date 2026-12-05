@@ -382,10 +382,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn clause_scope(&self, clause: ClauseKind) -> Visibility {
+    fn clause_scope(&self, _clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: ResultAliases::AnyName,
-            enclosing_queries: !matches!(clause, ClauseKind::GroupBy | ClauseKind::OrderBy),
+            enclosing_queries: true,
         }
     }
 
