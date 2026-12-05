@@ -1114,10 +1114,6 @@ impl AccessMethodSearch<'_, '_> {
                         )?;
                     }
                 }
-                // The IN values are not read in index order, so choosing this
-                // method gives up the order of the btree access it replaces.
-                let in_seek_cost =
-                    cost_with_where_work(&in_seek_method, ready_where, input_cardinality, params);
                 // Without stats, an IN seek replaces a seek on its own equality
                 // prefix whatever the estimates say, like SQLite does.
                 let replaces_prefix_seek = without_stats
@@ -1132,6 +1128,23 @@ impl AccessMethodSearch<'_, '_> {
                         ) => Arc::ptr_eq(a, b) && !constraint_refs.is_empty(),
                         _ => false,
                     };
+                // The IN seek adds a column to the seek it replaces, so it must
+                // not cost more or return more rows than that seek (SQLite does
+                // this in whereLoopAdjustCost). Else the cost grows with the
+                // length of the IN list, and a multi-index OR that costs the same
+                // for every list length beats the IN seek on a long list.
+                if replaces_prefix_seek {
+                    if best_access_method.cost < in_seek_method.cost {
+                        in_seek_method.cost = best_access_method.cost;
+                    }
+                    in_seek_method.estimated_rows_per_outer_row = in_seek_method
+                        .estimated_rows_per_outer_row
+                        .min(best_access_method.estimated_rows_per_outer_row);
+                }
+                // The IN values are not read in index order, so choosing this
+                // method gives up the order of the btree access it replaces.
+                let in_seek_cost =
+                    cost_with_where_work(&in_seek_method, ready_where, input_cardinality, params);
                 if replaces_prefix_seek || in_seek_cost + sort_penalty < best_cost_with_filters {
                     best_access_method = in_seek_method;
                     best_cost_with_filters = in_seek_cost;
