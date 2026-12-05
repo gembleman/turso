@@ -2109,36 +2109,6 @@ fn write_entries_chunk(
     Ok((total_size, completion))
 }
 
-/// Decode the entries of one self-contained spilled chunk.
-fn parse_chunk_entries(data: &[u8], expected_entries: usize) -> Result<Vec<HashEntry>> {
-    let mut entries = Vec::try_with_capacity_ext(expected_entries)?;
-    let mut offset = 0;
-    while offset < data.len() {
-        let Some((entry_len, varint_size)) = read_varint_partial(&data[offset..])? else {
-            return Err(LimboError::Corrupt("truncated spill chunk header".into()));
-        };
-        let start = offset + varint_size;
-        let end = start + entry_len as usize;
-        if end > data.len() {
-            return Err(LimboError::Corrupt("truncated spill chunk payload".into()));
-        }
-        let (entry, consumed) = HashEntry::deserialize(&data[start..end])?;
-        turso_assert!(
-            consumed == entry_len as usize,
-            "expected to consume entire entry"
-        );
-        entries.try_push(entry)?;
-        offset = end;
-    }
-    if unlikely(entries.len() != expected_entries) {
-        return Err(LimboError::Corrupt(format!(
-            "spill chunk entry count mismatch: expected {expected_entries}, got {}",
-            entries.len()
-        )));
-    }
-    Ok(entries)
-}
-
 /// Read the chunk at `file_offset` and decode its entries. Yields while the read
 /// is in flight; call again with the same arguments to resume.
 fn poll_chunk_entries(
@@ -2160,7 +2130,7 @@ fn poll_chunk_entries(
                 let len = reader.len.load(atomic::Ordering::Acquire);
                 let entries = {
                     let data = reader.buffer.read();
-                    parse_chunk_entries(&data[..len], expected_entries)?
+                    decode_spill_chunk(&data[..len], expected_entries)?
                 };
                 reader.len.store(0, atomic::Ordering::Release);
                 reader.buffer.write().clear();
@@ -2182,6 +2152,39 @@ fn poll_chunk_entries(
             }
         }
     }
+}
+
+/// Decode the entries of one spilled chunk.
+fn decode_spill_chunk(data: &[u8], expected_entries: usize) -> Result<Vec<HashEntry>> {
+    let data_len = data.len();
+    let mut entries = Vec::try_with_capacity_ext(expected_entries)?;
+    let mut offset = 0;
+    while offset < data_len {
+        let Some((entry_len, varint_size)) = read_varint_partial(&data[offset..])? else {
+            return Err(LimboError::InternalError(
+                "truncated spill chunk header".into(),
+            ));
+        };
+        let total_needed = varint_size + entry_len as usize;
+        if offset + total_needed > data_len {
+            return Err(LimboError::InternalError(
+                "truncated spill chunk payload".into(),
+            ));
+        }
+        let start = offset + varint_size;
+        let end = start + entry_len as usize;
+        let (entry, _consumed) = HashEntry::deserialize(&data[start..end])?;
+        entries.try_push(entry)?;
+        offset += total_needed;
+    }
+
+    if unlikely(entries.len() != expected_entries) {
+        return Err(LimboError::InternalError(format!(
+            "spill chunk entry count mismatch: expected {expected_entries}, got {}",
+            entries.len()
+        )));
+    }
+    Ok(entries)
 }
 
 /// HashTable is the build-side data structure used for hash joins and DISTINCT. It behaves like a
@@ -5380,36 +5383,8 @@ impl HashTable {
             let expected_entries = chunk.num_entries;
             let data_len = partition.buffer_len();
 
-            let data_guard = partition.read_buffer.read();
-            let data = &data_guard[..data_len];
-            let mut entries = Vec::try_with_capacity_ext(expected_entries)?;
-            let mut offset = 0;
-            while offset < data_len {
-                let Some((entry_len, varint_size)) = read_varint_partial(&data[offset..])? else {
-                    return Err(LimboError::InternalError(
-                        "truncated grace probe spill chunk header".into(),
-                    ));
-                };
-                let total_needed = varint_size + entry_len as usize;
-                if offset + total_needed > data_len {
-                    return Err(LimboError::InternalError(
-                        "truncated grace probe spill chunk payload".into(),
-                    ));
-                }
-                let start = offset + varint_size;
-                let end = start + entry_len as usize;
-                let (entry, _consumed) = HashEntry::deserialize(&data[start..end])?;
-                entries.try_push(entry)?;
-                offset += total_needed;
-            }
-            drop(data_guard);
-
-            if unlikely(entries.len() != expected_entries) {
-                return Err(LimboError::InternalError(format!(
-                    "grace probe spill chunk entry count mismatch: expected {expected_entries}, got {}",
-                    entries.len()
-                )));
-            }
+            let entries =
+                decode_spill_chunk(&partition.read_buffer.read()[..data_len], expected_entries)?;
 
             partition.buffer_len.store(0, atomic::Ordering::Release);
             partition.read_buffer.write().clear();
