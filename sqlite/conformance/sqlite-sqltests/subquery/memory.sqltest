@@ -588,8 +588,7 @@ expect {
     South|Alice|150
 }
 
-# Correlated outer reference in GROUP BY inside an IN-subquery should fail.
-# SQLite errors with "no such column: t2.d".
+# Correlated outer reference in GROUP BY inside an IN-subquery is valid (SQLite 3.54).
 @cross-check-integrity
 test subquery-correlated-outer-ref-in-group-by-in-subquery {
     create table t1(b, c);
@@ -601,12 +600,11 @@ test subquery-correlated-outer-ref-in-group-by-in-subquery {
       select t1.c from t1 as x group by t2.d having sum(x.b) > 100
     ) order by 1;
 }
-expect error {
-    no such column: t2\.d
+expect {
+    2
 }
 
-# Correlated outer reference wrapped in a scalar function in GROUP BY
-# should also be rejected.
+# Correlated outer reference wrapped in a scalar function in GROUP BY is valid.
 @cross-check-integrity
 test subquery-correlated-outer-ref-in-group-by-function-call {
     create table t1(b, c);
@@ -620,12 +618,11 @@ test subquery-correlated-outer-ref-in-group-by-function-call {
       group by abs(t2.d)
     );
 }
-expect error {
-    no such column: t2\.d
+expect {
+    2
 }
 
-# Correlated outer rowid aliases in GROUP BY are invalid.
-# SQLite reports the original alias token; Turso canonicalizes to rowid.
+# Correlated outer rowid aliases in GROUP BY are valid.
 @cross-check-integrity
 test subquery-correlated-outer-ref-in-group-by-rowid-alias-oid {
     create table t1(b, c);
@@ -639,8 +636,8 @@ test subquery-correlated-outer-ref-in-group-by-rowid-alias-oid {
       group by t2.oid
     );
 }
-expect error {
-    no such column: t2\.(oid|rowid)
+expect {
+    2
 }
 
 @cross-check-integrity
@@ -656,12 +653,11 @@ test subquery-correlated-outer-ref-in-group-by-rowid-alias-underscore {
       group by t2._rowid_
     );
 }
-expect error {
-    no such column: t2\.(_rowid_|rowid)
+expect {
+    2
 }
 
-# Correlated outer reference hidden in a nested scalar subquery in GROUP BY
-# should also fail with the same SQLite error.
+# Correlated outer reference hidden in a nested scalar subquery in GROUP BY is valid.
 @cross-check-integrity
 test subquery-correlated-outer-ref-in-nested-group-by-subquery {
     create table t1(b, c);
@@ -675,8 +671,8 @@ test subquery-correlated-outer-ref-in-nested-group-by-subquery {
       group by (select t2.d)
     );
 }
-expect error {
-    no such column: t2\.d
+expect {
+    2
 }
 
 # Uncorrelated IN-subquery in ORDER BY clause
