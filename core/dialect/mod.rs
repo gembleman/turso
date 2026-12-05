@@ -581,8 +581,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// SQLite (resolve.c, resolveSelectStep) binds WHERE, ON and HAVING with
     /// the result aliases (NC_UEList), and GROUP BY and ORDER BY with them in
     /// resolveOrderGroupBy. A subquery in such a clause reads the aliases too.
-    /// SQLite binds GROUP BY and ORDER BY without the enclosing queries: "The
-    /// ORDER BY and GROUP BY clauses may not refer to terms in outer queries".
+    /// Every clause reads the enclosing queries. The comment in resolve.c,
+    /// "The ORDER BY and GROUP BY clauses may not refer to terms in outer
+    /// queries", does not stop a column or an alias of an enclosing query in
+    /// a term of these clauses: SQLite accepts
+    /// `SELECT (SELECT c FROM u ORDER BY t.a LIMIT 1) FROM t`.
     /// The tables on the left of a LATERAL subquery, which SQLite does not
     /// have, are not an enclosing query, so every clause of the subquery
     /// reads them, as in PostgreSQL.
