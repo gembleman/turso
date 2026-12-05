@@ -11,8 +11,8 @@ use crate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
             as_binary_components, bound_to_table,
-            expr_contains_function_that_changes_within_statement, get_expr_affinity,
-            truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
+            expr_contains_function_that_changes_within_statement, expr_references_outer_query,
+            get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
         },
         expression_index::index_expression_position,
         plan::{
