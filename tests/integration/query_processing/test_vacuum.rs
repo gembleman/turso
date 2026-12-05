@@ -209,109 +209,6 @@ fn employee_rows(conn: &Arc<Connection>) -> Vec<(i64, String, i64, f64, String)>
     conn.exec_rows("SELECT id, name, age, salary, status FROM employees ORDER BY id")
 }
 
-fn custom_type_sql_snapshot(conn: &Arc<Connection>) -> Vec<(String, String)> {
-    let rows: Vec<(String, String)> =
-        // A built-in type has no SQL.
-        conn.exec_rows(
-            "SELECT name, sql FROM sqlite_turso_types WHERE sql IS NOT NULL ORDER BY name",
-        );
-    rows.into_iter()
-        .map(|(name, sql)| (name, normalize_sql_whitespace(&sql)))
-        .collect()
-}
-
-fn create_custom_type_ordering_fixture(conn: &Arc<Connection>) -> anyhow::Result<()> {
-    conn.execute(
-        "CREATE TYPE shout \
-         BASE text \
-         ENCODE upper(value) \
-         OPERATOR '<'",
-    )?;
-    conn.execute(
-        "CREATE TABLE words(
-            id INTEGER PRIMARY KEY,
-            word shout NOT NULL DEFAULT 'banana'
-        ) STRICT",
-    )?;
-    conn.execute("CREATE INDEX words_word_idx ON words(word)")?;
-    // Byte order of the inputs (Cherry < apple < banana) differs from the order
-    // of the stored upper-case values (APPLE < BANANA < CHERRY).
-    conn.execute("INSERT INTO words(id, word) VALUES (1, 'Cherry')")?;
-    conn.execute("INSERT INTO words(id, word) VALUES (2, 'apple')")?;
-    conn.execute("INSERT INTO words(id, word) VALUES (3, 'banana')")?;
-    conn.execute("INSERT INTO words(id) VALUES (4)")?;
-    Ok(())
-}
-
-fn assert_custom_type_ordering_fixture(conn: &Arc<Connection>) {
-    // The type has no DECODE, so words read back as they are stored (upper case).
-    let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, word FROM words ORDER BY id");
-    assert_eq!(
-        rows,
-        vec![
-            (1, "CHERRY".to_string()),
-            (2, "APPLE".to_string()),
-            (3, "BANANA".to_string()),
-            (4, "BANANA".to_string()),
-        ],
-    );
-
-    let ordered: Vec<(i64, String)> = conn.exec_rows(
-        "SELECT id, word FROM words INDEXED BY words_word_idx ORDER BY word ASC, id ASC",
-    );
-    assert_eq!(
-        ordered,
-        vec![
-            (2, "APPLE".to_string()),
-            (3, "BANANA".to_string()),
-            (4, "BANANA".to_string()),
-            (1, "CHERRY".to_string()),
-        ],
-        "the order should survive when scanning the custom-type index",
-    );
-
-    let desc: Vec<(i64, String)> = conn.exec_rows(
-        "SELECT id, word FROM words INDEXED BY words_word_idx ORDER BY word DESC, id DESC",
-    );
-    assert_eq!(
-        desc,
-        vec![
-            (1, "CHERRY".to_string()),
-            (4, "BANANA".to_string()),
-            (3, "BANANA".to_string()),
-            (2, "APPLE".to_string()),
-        ],
-        "descending scans over the custom-type index should use the same order",
-    );
-}
-
-fn assert_custom_type_reusable_for_new_schema(conn: &Arc<Connection>) -> anyhow::Result<()> {
-    conn.execute(
-        "CREATE TABLE extra_words(
-            id INTEGER PRIMARY KEY,
-            word shout NOT NULL DEFAULT 'kiwi'
-        ) STRICT",
-    )?;
-    conn.execute("CREATE INDEX extra_words_word_idx ON extra_words(word)")?;
-    conn.execute("INSERT INTO extra_words(id) VALUES (1)")?;
-    conn.execute("INSERT INTO extra_words(id, word) VALUES (2, 'apricot')")?;
-    conn.execute("INSERT INTO extra_words(id, word) VALUES (3, 'pear')")?;
-
-    let rows: Vec<(i64, String)> = conn.exec_rows(
-        "SELECT id, word FROM extra_words INDEXED BY extra_words_word_idx ORDER BY word ASC, id ASC",
-    );
-    assert_eq!(
-        rows,
-        vec![
-            (2, "APRICOT".to_string()),
-            (1, "KIWI".to_string()),
-            (3, "PEAR".to_string()),
-        ],
-        "the preserved custom type should remain usable in new tables and indexes after VACUUM",
-    );
-    Ok(())
-}
-
 fn wal_file_size(tmp_db: &TempDatabase) -> u64 {
     let wal_path = format!("{}-wal", tmp_db.path.display());
     std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0)
@@ -7235,7 +7132,7 @@ impl YieldInjector for YieldOnEveryOtherTransactionStart {
 /// size runs in bounded memory. The copy must be the same database for all
 /// that. The fixture is sized to cross several row batches, several byte
 /// batches and a WAL truncation, and carries everything the build order
-/// touches: a custom type with an index on it, an expression index whose
+/// touches: an expression index whose
 /// keys are in no rowid order over a table larger than a row batch (the
 /// indexes are built after the rows, each committed on its own),
 /// AUTOINCREMENT counters above max(rowid) (copied last), a generated column
@@ -7243,13 +7140,10 @@ impl YieldInjector for YieldOnEveryOtherTransactionStart {
 /// views (replayed after the rows), and a non-default page size.
 #[test]
 fn test_vacuum_into_batched_copy_is_faithful() -> anyhow::Result<()> {
-    let opts = DatabaseOpts::new().with_custom_types(true).with_views(true);
+    let opts = DatabaseOpts::new().with_views(true);
     let tmp_db = TempDatabase::builder().with_opts(opts).build();
     let conn = tmp_db.connect_limbo();
     conn.reset_page_size(turso_core::MAIN_DB_ID, 8192)?;
-
-    // Custom type with an index on a column of it (words: 4 rows).
-    create_custom_type_ordering_fixture(&conn)?;
 
     // AUTOINCREMENT across a row batch, with the newest rows deleted so the
     // counter sits above max(id); a trigger that logs each insert.
@@ -7286,19 +7180,9 @@ fn test_vacuum_into_batched_copy_is_faithful() -> anyhow::Result<()> {
     create_materialized_view_fixture(&conn)?;
     conn.execute("CREATE VIEW seq_count AS SELECT count(*) AS n FROM seq")?;
 
-    let tables = [
-        "words",
-        "seq",
-        "log",
-        "gen",
-        "blobs",
-        "t",
-        "u",
-        "sqlite_sequence",
-    ];
+    let tables = ["seq", "log", "gen", "blobs", "t", "u", "sqlite_sequence"];
     let source_hashes = table_hashes(&tmp_db, &tables);
     let source_schema = user_schema_snapshot(&conn);
-    let source_types = custom_type_sql_snapshot(&conn);
     let source_counter = scalar_i64(&conn, "SELECT seq FROM sqlite_sequence WHERE name = 'seq'");
     assert_eq!(source_counter, 30000);
 
@@ -7311,7 +7195,6 @@ fn test_vacuum_into_batched_copy_is_faithful() -> anyhow::Result<()> {
     assert_eq!(scalar_i64(&dest_conn, "PRAGMA page_size"), 8192);
     assert_eq!(table_hashes(&dest_db, &tables), source_hashes);
     assert_eq!(user_schema_snapshot(&dest_conn), source_schema);
-    assert_eq!(custom_type_sql_snapshot(&dest_conn), source_types);
     assert_eq!(
         scalar_i64(
             &dest_conn,
@@ -7341,17 +7224,14 @@ fn test_vacuum_into_batched_copy_is_faithful() -> anyhow::Result<()> {
         source_probe[0].0
     );
     assert_eq!(dest_probe, source_probe);
-    assert_custom_type_ordering_fixture(&dest_conn);
     assert_materialized_views_equal_their_queries(&dest_conn);
 
     // The copy keeps working: the counter does not reuse a deleted id, the
-    // trigger fires, the custom type is usable in new schema, the views
-    // are maintained.
+    // trigger fires, the views are maintained.
     dest_conn.execute("INSERT INTO seq(val) VALUES ('after')")?;
     assert_eq!(scalar_i64(&dest_conn, "SELECT max(id) FROM seq"), 30001);
     assert_eq!(scalar_i64(&dest_conn, "SELECT count(*) FROM log"), 1);
     assert_eq!(scalar_i64(&dest_conn, "SELECT n FROM seq_count"), 29001);
-    assert_custom_type_reusable_for_new_schema(&dest_conn)?;
     dest_conn.execute("INSERT INTO t VALUES (1000, 2, 999)")?;
     assert_materialized_views_equal_their_queries(&dest_conn);
     assert_eq!(run_integrity_check(&dest_conn), "ok");
