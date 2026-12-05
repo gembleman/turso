@@ -209,6 +209,109 @@ fn employee_rows(conn: &Arc<Connection>) -> Vec<(i64, String, i64, f64, String)>
     conn.exec_rows("SELECT id, name, age, salary, status FROM employees ORDER BY id")
 }
 
+fn custom_type_sql_snapshot(conn: &Arc<Connection>) -> Vec<(String, String)> {
+    let rows: Vec<(String, String)> =
+        // A built-in type has no SQL.
+        conn.exec_rows(
+            "SELECT name, sql FROM sqlite_turso_types WHERE sql IS NOT NULL ORDER BY name",
+        );
+    rows.into_iter()
+        .map(|(name, sql)| (name, normalize_sql_whitespace(&sql)))
+        .collect()
+}
+
+fn create_custom_type_ordering_fixture(conn: &Arc<Connection>) -> anyhow::Result<()> {
+    conn.execute(
+        "CREATE TYPE shout \
+         BASE text \
+         ENCODE upper(value) \
+         OPERATOR '<'",
+    )?;
+    conn.execute(
+        "CREATE TABLE words(
+            id INTEGER PRIMARY KEY,
+            word shout NOT NULL DEFAULT 'banana'
+        ) STRICT",
+    )?;
+    conn.execute("CREATE INDEX words_word_idx ON words(word)")?;
+    // Byte order of the inputs (Cherry < apple < banana) differs from the order
+    // of the stored upper-case values (APPLE < BANANA < CHERRY).
+    conn.execute("INSERT INTO words(id, word) VALUES (1, 'Cherry')")?;
+    conn.execute("INSERT INTO words(id, word) VALUES (2, 'apple')")?;
+    conn.execute("INSERT INTO words(id, word) VALUES (3, 'banana')")?;
+    conn.execute("INSERT INTO words(id) VALUES (4)")?;
+    Ok(())
+}
+
+fn assert_custom_type_ordering_fixture(conn: &Arc<Connection>) {
+    // The type has no DECODE, so words read back as they are stored (upper case).
+    let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, word FROM words ORDER BY id");
+    assert_eq!(
+        rows,
+        vec![
+            (1, "CHERRY".to_string()),
+            (2, "APPLE".to_string()),
+            (3, "BANANA".to_string()),
+            (4, "BANANA".to_string()),
+        ],
+    );
+
+    let ordered: Vec<(i64, String)> = conn.exec_rows(
+        "SELECT id, word FROM words INDEXED BY words_word_idx ORDER BY word ASC, id ASC",
+    );
+    assert_eq!(
+        ordered,
+        vec![
+            (2, "APPLE".to_string()),
+            (3, "BANANA".to_string()),
+            (4, "BANANA".to_string()),
+            (1, "CHERRY".to_string()),
+        ],
+        "the order should survive when scanning the custom-type index",
+    );
+
+    let desc: Vec<(i64, String)> = conn.exec_rows(
+        "SELECT id, word FROM words INDEXED BY words_word_idx ORDER BY word DESC, id DESC",
+    );
+    assert_eq!(
+        desc,
+        vec![
+            (1, "CHERRY".to_string()),
+            (4, "BANANA".to_string()),
+            (3, "BANANA".to_string()),
+            (2, "APPLE".to_string()),
+        ],
+        "descending scans over the custom-type index should use the same order",
+    );
+}
+
+fn assert_custom_type_reusable_for_new_schema(conn: &Arc<Connection>) -> anyhow::Result<()> {
+    conn.execute(
+        "CREATE TABLE extra_words(
+            id INTEGER PRIMARY KEY,
+            word shout NOT NULL DEFAULT 'kiwi'
+        ) STRICT",
+    )?;
+    conn.execute("CREATE INDEX extra_words_word_idx ON extra_words(word)")?;
+    conn.execute("INSERT INTO extra_words(id) VALUES (1)")?;
+    conn.execute("INSERT INTO extra_words(id, word) VALUES (2, 'apricot')")?;
+    conn.execute("INSERT INTO extra_words(id, word) VALUES (3, 'pear')")?;
+
+    let rows: Vec<(i64, String)> = conn.exec_rows(
+        "SELECT id, word FROM extra_words INDEXED BY extra_words_word_idx ORDER BY word ASC, id ASC",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            (2, "APRICOT".to_string()),
+            (1, "KIWI".to_string()),
+            (3, "PEAR".to_string()),
+        ],
+        "the preserved custom type should remain usable in new tables and indexes after VACUUM",
+    );
+    Ok(())
+}
+
 fn wal_file_size(tmp_db: &TempDatabase) -> u64 {
     let wal_path = format!("{}-wal", tmp_db.path.display());
     std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0)
