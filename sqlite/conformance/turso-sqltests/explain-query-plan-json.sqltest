@@ -180,7 +180,7 @@ test quotes-in-the-statement-are-escaped-in-the-echo {
     ORDER BY u.age;
 }
 expect {
-    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT u.name\n    FROM users u\n    WHERE u.name = 'a \"quoted\" name'\n    ORDER BY u.age;","result_columns":["name"],"nodes":[{"id":1,"parent":null,"detail":"SCAN users AS u USING INDEX idx_users_age","op":{"type":"scan","table":"users","alias":"u","source":"table","index":{"name":"idx_users_age","covering":false,"ephemeral":false},"estimate":{"input_rows":1,"rows_per_input":100000,"output_rows":100000,"access_cost":33003.51,"total_cost":33003.51}}}]}
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT u.name\n    FROM users u\n    WHERE u.name = 'a \"quoted\" name'\n    ORDER BY u.age;","result_columns":["name"],"nodes":[{"id":1,"parent":null,"detail":"SCAN users AS u","op":{"type":"scan","table":"users","alias":"u","source":"table","estimate":{"input_rows":1,"rows_per_input":100000,"output_rows":100000,"access_cost":23000,"total_cost":23000}}},{"id":12,"parent":null,"detail":"USE SORTER FOR ORDER BY","op":{"type":"order_by","method":"sorter"}}]}
 }
 
 test the-format-clause-is-case-insensitive {

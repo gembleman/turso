@@ -559,7 +559,7 @@ test orderby_fixed_column_limit_no_sorter {
     EXPLAIN QUERY PLAN SELECT * FROM ev WHERE b = 2 ORDER BY b LIMIT 10;
 }
 expect {
-    1|0|0|SCAN ev
+    1|0|0|SCAN ev USING COVERING INDEX ev_abc
 }
 
 @setup fixed_by_where_equality

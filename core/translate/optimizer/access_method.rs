@@ -316,10 +316,11 @@ pub(super) fn choose_best_btree_candidate(
     // that pass the filters of the query, whatever index it reads. The table
     // scan that seeds the best choice does not give the order.
     let unordered_sort_cost = if maybe_order_target.is_some() {
-        let mut rhs_only_mask = TableMask::default();
-        rhs_only_mask.set(rhs_table_idx)?;
+        // Terms on the tables before this one, such as a join key, also cut the rows.
+        let mut evaluable_mask = lhs_mask.try_clone()?;
+        evaluable_mask.set(rhs_table_idx)?;
         let sorted_rows =
-            *base_row_count * residual_selectivity(rhs_constraints, &[], &rhs_only_mask)?;
+            *base_row_count * residual_selectivity(rhs_constraints, &[], &evaluable_mask)?;
         estimate_sort_cpu_cost(sorted_rows.max(1.0), params)
     } else {
         Cost(0.0)
