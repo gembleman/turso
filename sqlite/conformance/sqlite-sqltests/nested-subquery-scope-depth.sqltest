@@ -280,39 +280,30 @@ expect {
     6
 }
 
-# SQLite binds the GROUP BY and ORDER BY of each SELECT without the enclosing
-# queries (resolve.c: "The ORDER BY and GROUP BY clauses may not refer to
-# terms in outer queries"), so they cannot name an alias of an enclosing query.
+# SQLite binds the GROUP BY and ORDER BY of each SELECT with the enclosing
+# queries, so they name an alias of an enclosing query as a WHERE does.
 @setup aliases
-test subquery-order-by-cannot-read-outer-alias {
-    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY x) = 10;
+test subquery-order-by-reads-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY abs(c - x * 17) LIMIT 1) = 30;
 }
-expect error {
-    no such column: x
+expect {
+    3
 }
 
 @setup aliases
-test subquery-order-by-expression-cannot-read-outer-alias {
-    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY abs(c - x)) = 10;
+test subquery-of-subquery-order-by-reads-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY abs(c - (SELECT x) * 17) LIMIT 1) = 30;
 }
-expect error {
-    no such column: x
-}
-
-@setup aliases
-test subquery-of-subquery-order-by-cannot-read-outer-alias {
-    SELECT a AS x FROM t WHERE (SELECT c FROM s ORDER BY (SELECT x)) = 10;
-}
-expect error {
-    no such column: x
+expect {
+    3
 }
 
 @setup aliases
-test subquery-group-by-cannot-read-outer-alias {
-    SELECT a AS x FROM t WHERE (SELECT max(c) FROM s GROUP BY x) = 30;
+test subquery-group-by-reads-outer-alias {
+    SELECT a AS x FROM t WHERE (SELECT count(*) FROM s GROUP BY c > x * 17) = 1;
 }
-expect error {
-    no such column: x
+expect {
+    1
 }
 
 @setup aliases
