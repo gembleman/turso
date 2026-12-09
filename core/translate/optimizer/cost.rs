@@ -702,15 +702,13 @@ fn estimate_rows_from_analyze_stats(
 /// The row count estimate of a table, with the costs that depend only on it.
 ///
 /// The join order search costs each table once for each set of tables that
-/// can come before it. The B-tree depth takes two logarithms and the sort cost
-/// one, so the search computes them once for each table.
+/// can come before it. The B-tree depth takes two logarithms, so the search
+/// computes it once for each table.
 #[derive(Debug, Clone, Copy)]
 pub struct TableRows {
     pub rows: RowCountEstimate,
     /// [estimate_btree_depth] of `rows` and `rows_per_table_page`.
     pub btree_depth: f64,
-    /// [estimate_sort_cpu_cost] of `rows`.
-    pub sort_cpu_cost: Cost,
 }
 
 impl TableRows {
@@ -718,7 +716,6 @@ impl TableRows {
         Self {
             rows,
             btree_depth: estimate_btree_depth(*rows, params.rows_per_table_page),
-            sort_cpu_cost: estimate_sort_cpu_cost(*rows, params),
         }
     }
 }
@@ -915,6 +912,7 @@ mod tests {
             comparison_affinity: None,
             null_matching,
             collation: None,
+            constraining_expr_is_volatile: false,
         }
     }
 
