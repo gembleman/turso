@@ -337,7 +337,7 @@ pub(crate) enum RefreshAnalyzeStatsState {
     Running {
         stmt: Box<Statement>,
         schema_snapshot: Arc<Schema>,
-        stats: AnalyzeStats,
+        stats: Box<AnalyzeStats>,
         mark: StatsLoadMark,
     },
 }
@@ -413,8 +413,7 @@ fn refresh_analyze_stats_nonblock_inner(
                 *st = RefreshAnalyzeStatsState::Running {
                     stmt: Box::new(stmt),
                     schema_snapshot,
-                    stats: AnalyzeStats::new(conn.ident_rules()),
-
+                    stats: Box::new(AnalyzeStats::new(conn.ident_rules())),
                     mark,
                 };
             }
@@ -429,7 +428,7 @@ fn refresh_analyze_stats_nonblock_inner(
                     Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                     Ok(IOResult::Done(())) => {
                         let mark = *mark;
-                        let mut stats = std::mem::take(stats);
+                        let mut stats = *std::mem::take(stats);
                         stats.loaded = Some(mark);
                         // Drop the statement and `schema_snapshot` before
                         // installing so a solely-owned connection schema (for
