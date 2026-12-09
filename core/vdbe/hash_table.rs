@@ -8632,7 +8632,7 @@ mod hashtests {
                         else {
                             break;
                         };
-                        let pidx = ht.partition_for_keys(&probe.key_values).unwrap();
+                        let pidx = ht.grace_current_partition_idx().unwrap();
                         if let Some(entry) =
                             ht.probe_partition(pidx, &probe.key_values, None).unwrap()
                         {
