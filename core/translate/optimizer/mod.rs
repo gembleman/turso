@@ -2,7 +2,7 @@ use super::{
     emitter::Resolver,
     expr_context::{ExprContext, ExprProperties, TableMetadata},
     plan::{
-        DeletePlan, Distinctness, GroupBy, InSeekPrefix, InSeekSource, IterationDirection,
+        DeletePlan, Distinctness, GroupBy, InSeekEq, InSeekKey, InSeekSource, IterationDirection,
         JoinInfo, JoinOrderMember, JoinOrigin, JoinType, JoinedTable, MinMaxDef, MultiIndexBranch,
         MultiIndexScanOp, Operation, Plan, Search, SeekDef, SeekKey, SelectPlan, SetOperation,
         SimpleAggregate, TablePlanEstimate, TableReferences, UnmatchedRightRowsPlan, UpdatePlan,
@@ -35,9 +35,12 @@ use crate::{
         },
         insert::ROWID_COLUMN,
         optimizer::{
-            access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch},
+            access_method::{
+                in_seek_affinity, AccessMethod, AccessMethodParams, AccessMethodSearch,
+            },
             constraints::{
-                ConstraintUseCandidate, RangeConstraintRef, SeekRangeConstraint, TableConstraints,
+                ConstraintOperator, ConstraintUseCandidate, RangeConstraintRef,
+                SeekRangeConstraint, TableConstraints,
             },
             cost::RowCountEstimate,
             multi_index::{MultiIndexBranchAccessParams, MultiIndexBranchParams},
@@ -3407,33 +3410,28 @@ fn operation_for_unmatched_right_rows(
                 resolver,
             )
         }
-        AccessMethodParams::InSeek {
-            index,
-            affinity,
-            where_term_idx,
-            prefix_refs,
-        } => {
-            let source = in_seek_source(&original_where_clause[where_term_idx].expr, affinity)?;
-            let prefix = in_seek_prefix(
+        AccessMethodParams::InSeek { index, key_refs } => {
+            let key = in_seek_key(
                 &table_constraints.constraints,
-                &prefix_refs,
+                &key_refs,
+                unmatched_table.btree().as_deref(),
                 original_where_clause,
                 table_references,
                 resolver,
-            );
+            )?;
             mark_seek_constraints_consumed(
                 &table_constraints.constraints,
-                &prefix_refs,
+                &key_refs,
                 where_clause_for_unmatched_rows,
                 false,
                 false,
             );
-            where_clause_for_unmatched_rows[where_term_idx].consumed = true;
-            Ok(Operation::Search(Search::InSeek {
-                index,
-                source,
-                prefix,
-            }))
+            mark_in_seek_terms_consumed(
+                &table_constraints.constraints,
+                &key_refs,
+                where_clause_for_unmatched_rows,
+            );
+            Ok(Operation::Search(Search::InSeek { index, key }))
         }
         AccessMethodParams::MultiIndexScan {
             branches,
@@ -3873,30 +3871,32 @@ fn apply_table_access_plan(
                         resolver,
                     )?;
             }
-            AccessMethodParams::InSeek {
-                index,
-                affinity,
-                where_term_idx,
-                prefix_refs,
-            } => {
-                let source = in_seek_source(&where_clause[*where_term_idx].expr, *affinity)?;
+            AccessMethodParams::InSeek { index, key_refs } => {
                 let is_outer_join = table_references.joined_tables()[table_idx]
                     .join_info
                     .as_ref()
                     .is_some_and(|join_info| join_info.is_outer());
-                let prefix = in_seek_prefix(
+                let key = in_seek_key(
                     &constraints_per_table[table_idx].constraints,
-                    prefix_refs,
+                    key_refs,
+                    table_references.joined_tables()[table_idx]
+                        .btree()
+                        .as_deref(),
                     where_clause,
                     table_references,
                     resolver,
-                );
+                )?;
                 mark_seek_constraints_consumed(
                     &constraints_per_table[table_idx].constraints,
-                    prefix_refs,
+                    key_refs,
                     where_clause,
                     is_outer_join,
                     hash_join_build_only_tables.get(table_idx),
+                );
+                mark_in_seek_terms_consumed(
+                    &constraints_per_table[table_idx].constraints,
+                    key_refs,
+                    where_clause,
                 );
                 if let Some(index) = partial_index(index.as_ref()) {
                     mark_partial_index_predicate_terms_consumed(
@@ -3906,12 +3906,10 @@ fn apply_table_access_plan(
                         is_outer_join,
                     );
                 }
-                where_clause[*where_term_idx].consumed = true;
                 table_references.joined_tables_mut()[table_idx].op =
                     Operation::Search(Search::InSeek {
                         index: index.clone(),
-                        source,
-                        prefix,
+                        key,
                     });
             }
         }
@@ -4119,30 +4117,55 @@ fn btree_search_operation(
     }))
 }
 
-/// The equalities an IN seek holds fixed, as the expressions that fix them.
-fn in_seek_prefix(
+/// The terms of an IN seek key: the value that fixes each `=` column and the
+/// source of the values of each `IN` column.
+fn in_seek_key(
     constraints: &[Constraint],
-    prefix_refs: &[RangeConstraintRef],
+    key_refs: &[RangeConstraintRef],
+    table: Option<&BTreeTable>,
     where_clause: &[WhereTerm],
     table_references: &TableReferences,
     resolver: &Resolver,
-) -> Vec<InSeekPrefix> {
-    prefix_refs
+) -> Result<Vec<InSeekKey>> {
+    key_refs
         .iter()
         .map(|cref| {
-            // `in_seek_eq_prefix` only returns references that have an equality.
             let eq = cref
                 .eq
                 .as_ref()
-                .expect("an IN seek prefix column has an equality");
-            let (_, expr, affinity) = constraints[eq.constraint_pos].get_constraining_expr(
+                .expect("an IN seek key column has an equality");
+            let constraint = &constraints[eq.constraint_pos];
+            if matches!(constraint.operator, ConstraintOperator::In { .. }) {
+                let affinity = match table {
+                    Some(table) => in_seek_affinity(table, constraint),
+                    None => Affinity::Integer,
+                };
+                let term = &where_clause[constraint.where_clause_pos.0];
+                return Ok(InSeekKey::In(in_seek_source(&term.expr, affinity)?));
+            }
+            let (_, expr, affinity) = constraint.get_constraining_expr(
                 where_clause,
                 Some(table_references),
                 Some(resolver),
             );
-            InSeekPrefix { expr, affinity }
+            Ok(InSeekKey::Eq(InSeekEq { expr, affinity }))
         })
         .collect()
+}
+
+/// Mark the `IN` terms of an IN seek key as consumed. The planner only picks
+/// an `IN` that an outer join cannot null-extend past, so it never stays a filter.
+fn mark_in_seek_terms_consumed(
+    constraints: &[Constraint],
+    key_refs: &[RangeConstraintRef],
+    where_clause: &mut [WhereTerm],
+) {
+    for eq in key_refs.iter().filter_map(|cref| cref.eq.as_ref()) {
+        let constraint = &constraints[eq.constraint_pos];
+        if matches!(constraint.operator, ConstraintOperator::In { .. }) {
+            where_clause[constraint.where_clause_pos.0].consumed = true;
+        }
+    }
 }
 
 fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {

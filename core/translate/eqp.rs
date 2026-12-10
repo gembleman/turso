@@ -478,13 +478,13 @@ pub(crate) fn seek_constraint_parts(index: Option<&Index>, seek_def: &SeekDef) -
     parts
 }
 
-/// The constrained columns of an IN seek: the equality prefix, then the IN column.
-pub(crate) fn in_seek_constraint_parts(index: Option<&Index>, prefix_len: usize) -> Vec<String> {
+/// The constrained columns of an IN seek: the first `key_len` index columns.
+pub(crate) fn in_seek_constraint_parts(index: Option<&Index>, key_len: usize) -> Vec<String> {
     match index {
         Some(index) => index
             .columns
             .iter()
-            .take(prefix_len + 1)
+            .take(key_len)
             .map(|col| format!("{}=?", col.name))
             .collect(),
         None => vec!["rowid=?".to_string()],
@@ -547,12 +547,12 @@ pub(crate) fn eqp_detail_for_table_op(
                     seek_constraint_parts(index.as_deref(), seek_def),
                     seek_def.iter_dir == IterationDirection::Backwards,
                 ),
-                Search::InSeek { index, prefix, .. } => (
+                Search::InSeek { index, key } => (
                     EqpSearchKind::InSeek,
                     index
                         .as_ref()
                         .map(|index| eqp_index(index, table.utilizes_covering_index())),
-                    in_seek_constraint_parts(index.as_deref(), prefix.len()),
+                    in_seek_constraint_parts(index.as_deref(), key.len()),
                     false,
                 ),
             };

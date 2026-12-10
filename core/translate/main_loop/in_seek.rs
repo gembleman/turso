@@ -1,80 +1,102 @@
 use super::*;
 use crate::schema::ident::Ident;
-use crate::translate::plan::InSeekPrefix;
+use crate::translate::emitter::InSeekLoop;
+use crate::translate::plan::{InSeekEq, InSeekKey};
 
-/// Emit the start of the two-level loop for an `IN` search.
+/// Emit the start of the nested loops for an `IN` search.
 ///
-/// The outer loop reads one value from the `IN` list. The inner loop reads all
-/// table or index rows that match that value.
+/// Each `IN` of `key` has a loop that reads one value of its list. The loops
+/// nest in key order, and the innermost one reads all table or index rows that
+/// match the current combination of values.
 /// The main loop and the unmatched-right read use this bytecode shape.
 ///
-/// When `prefix` is not empty, the `IN` column follows equalities on the
-/// leading columns of `index`. Each seek key is the prefix values followed by
-/// one `IN` value. The prefix is evaluated once, before the outer loop, and a
-/// NULL prefix value ends the loop at once because `=` never matches NULL.
+/// Each seek key is one value for each column of `key`. The `=` terms are
+/// evaluated once, before the outer loop, and a NULL value ends the loop at
+/// once because `=` never matches NULL.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
     index: Option<&Arc<Index>>,
-    source: &InSeekSource,
-    prefix: &[InSeekPrefix],
+    key: &[InSeekKey],
     table_cursor_id: Option<CursorID>,
     index_cursor_id: Option<CursorID>,
     loop_start: BranchOffset,
     loop_end: BranchOffset,
 ) -> Result<InSeekMetadata> {
-    let source_cursor_id = open_in_seek_source_cursor(
+    let mut source_cursor_ids = Vec::new();
+    for (col_pos, term) in key.iter().enumerate() {
+        if let InSeekKey::In(source) = term {
+            let cursor_id = open_in_seek_source_cursor(
+                program,
+                table_references,
+                resolver,
+                index,
+                source,
+                col_pos,
+            )?;
+            program.emit_insn(Insn::NullRow { cursor_id });
+            source_cursor_ids.push(cursor_id);
+        }
+    }
+    // Each `=` term is checked before `Rewind`: a NULL value leaves the source
+    // cursors on their NULL rows, so the outer loop's `Next` ends at once when
+    // an outer join re-enters the loop body to emit its NULL-extended row.
+    let key_start = program.alloc_registers(key.len());
+    emit_in_seek_eq_terms(
         program,
         table_references,
         resolver,
         index,
-        source,
-        prefix.len(),
-    )?;
-    program.emit_insn(Insn::NullRow {
-        cursor_id: source_cursor_id,
-    });
-    // The prefix registers are followed by the register that holds each `IN` value.
-    // The prefix is checked before `Rewind`: a NULL prefix leaves the source
-    // cursor on its NULL row, so the outer loop's `Next` ends at once when an
-    // outer join re-enters the loop body to emit its NULL-extended row.
-    let key_start = program.alloc_registers(prefix.len() + 1);
-    emit_in_seek_prefix(
-        program,
-        table_references,
-        resolver,
-        index,
-        prefix,
+        key,
         key_start,
         loop_end,
     )?;
-    program.emit_insn(Insn::Rewind {
-        cursor_id: source_cursor_id,
-        pc_if_empty: loop_end,
-    });
-    let num_regs = prefix.len() + 1;
 
-    let outer_loop_start = program.allocate_label();
-    program.preassign_label_to_next_insn(outer_loop_start);
-    let next_value = program.allocate_label();
-    emit_in_seek_key(
-        program,
-        table_references,
-        resolver,
-        index,
-        source,
-        source_cursor_id,
-        next_value,
-        key_start + prefix.len(),
-        prefix.len(),
-    )?;
+    let mut loops: Vec<InSeekLoop> = Vec::with_capacity(source_cursor_ids.len());
+    let mut sources = key
+        .iter()
+        .enumerate()
+        .filter_map(|(col_pos, term)| term.source().map(|source| (col_pos, source)));
+    for cursor_id in source_cursor_ids {
+        let (col_pos, source) = sources.next().expect("each source has a cursor");
+        let pc_if_empty = loops.last().map_or(loop_end, |outer| outer.next_val_label);
+        program.emit_insn(Insn::Rewind {
+            cursor_id,
+            pc_if_empty,
+        });
+        let loop_start_label = program.allocate_label();
+        program.preassign_label_to_next_insn(loop_start_label);
+        let next_value = program.allocate_label();
+        emit_in_seek_key(
+            program,
+            table_references,
+            resolver,
+            index,
+            source,
+            cursor_id,
+            next_value,
+            key_start + col_pos,
+            col_pos,
+        )?;
+        loops.push(InSeekLoop {
+            ephemeral_cursor_id: cursor_id,
+            outer_loop_start: loop_start_label,
+            next_val_label: next_value,
+        });
+    }
+
+    let num_regs = key.len();
+    let innermost_next_value = loops
+        .last()
+        .expect("an IN seek has an IN term")
+        .next_val_label;
     if index.is_none() {
         program.emit_insn(Insn::SeekRowid {
             cursor_id: table_cursor_id.expect("a rowid IN search must have a table cursor"),
             src_reg: key_start,
-            target_pc: next_value,
+            target_pc: innermost_next_value,
         });
     } else {
         let index_cursor_id =
@@ -83,7 +105,7 @@ pub(super) fn emit_in_seek_start(
             cursor_id: index_cursor_id,
             start_reg: key_start,
             num_regs,
-            target_pc: next_value,
+            target_pc: innermost_next_value,
             is_index: true,
             eq_only: false,
             null_matching_mask: Default::default(),
@@ -93,37 +115,62 @@ pub(super) fn emit_in_seek_start(
             cursor_id: index_cursor_id,
             start_reg: key_start,
             num_regs,
-            target_pc: next_value,
+            target_pc: innermost_next_value,
         });
         if let Some(table_cursor_id) = table_cursor_id {
             program.emit_deferred_seek(index_cursor_id, table_cursor_id);
         }
     }
 
-    Ok(InSeekMetadata {
-        ephemeral_cursor_id: source_cursor_id,
-        outer_loop_start,
-        next_val_label: next_value,
-    })
+    Ok(InSeekMetadata { loops })
 }
 
-/// Evaluate the equality prefix of an `IN` seek into `key_start..` as seek key
+/// Evaluate the `=` terms of an `IN` seek into `key_start..` as seek key
 /// components. A NULL value jumps to `loop_end`. An index holds encoded values
-/// and compares with affinity-converted keys, so the prefix is prepared as for
-/// any other index seek.
-fn emit_in_seek_prefix(
+/// and compares with affinity-converted keys, so each run of `=` terms is
+/// prepared as for any other index seek.
+fn emit_in_seek_eq_terms(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
     index: Option<&Arc<Index>>,
-    prefix: &[InSeekPrefix],
+    key: &[InSeekKey],
     key_start: usize,
     loop_end: BranchOffset,
 ) -> Result<()> {
-    if prefix.is_empty() {
-        return Ok(());
+    let mut col_pos = 0;
+    for run in key.chunk_by(|a, b| a.eq().is_some() == b.eq().is_some()) {
+        let eqs: Vec<&InSeekEq> = run.iter().filter_map(InSeekKey::eq).collect();
+        if !eqs.is_empty() {
+            emit_in_seek_eq_run(
+                program,
+                table_references,
+                resolver,
+                index,
+                &eqs,
+                col_pos,
+                key_start + col_pos,
+                loop_end,
+            )?;
+        }
+        col_pos += run.len();
     }
-    for (i, term) in prefix.iter().enumerate() {
+    Ok(())
+}
+
+/// Evaluate consecutive `=` terms that start at index column `col_pos`.
+#[expect(clippy::too_many_arguments)]
+fn emit_in_seek_eq_run(
+    program: &mut ProgramBuilder,
+    table_references: &TableReferences,
+    resolver: &Resolver<'_>,
+    index: Option<&Arc<Index>>,
+    run: &[&InSeekEq],
+    col_pos: usize,
+    key_start: usize,
+    loop_end: BranchOffset,
+) -> Result<()> {
+    for (i, term) in run.iter().enumerate() {
         let reg = key_start + i;
         translate_seek_key_expr(program, table_references, resolver, &term.expr, reg)?;
         emit_seek_key_null_exit(
@@ -143,12 +190,12 @@ fn emit_in_seek_prefix(
         table_references,
         index,
         key_start,
-        prefix.iter().map(|term| Some(&term.expr)),
-        0,
+        run.iter().map(|term| Some(&term.expr)),
+        col_pos,
         None,
         resolver,
     )?;
-    let affinities: String = prefix
+    let affinities: String = run
         .iter()
         .map(|term| {
             if term.affinity.expr_needs_no_affinity_change(&term.expr) {
@@ -158,7 +205,7 @@ fn emit_in_seek_prefix(
             }
         })
         .collect();
-    emit_seek_key_affinity(program, key_start, prefix.len(), affinities);
+    emit_seek_key_affinity(program, key_start, run.len(), affinities);
     Ok(())
 }
 
@@ -318,7 +365,7 @@ pub(super) fn open_in_seek_source_cursor(
     }
 }
 
-/// Emit the end of the two-level loop for an `IN` search.
+/// Emit the end of the nested loops for an `IN` search.
 pub(super) fn emit_in_seek_end(
     program: &mut ProgramBuilder,
     index_cursor_id: Option<CursorID>,
@@ -335,11 +382,13 @@ pub(super) fn emit_in_seek_end(
             is_index: false,
         });
     }
-    program.preassign_label_to_next_insn(meta.next_val_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: meta.ephemeral_cursor_id,
-        pc_if_next: meta.outer_loop_start,
-        fullscan: false,
-        is_index: false,
-    });
+    for in_loop in meta.loops.iter().rev() {
+        program.preassign_label_to_next_insn(in_loop.next_val_label);
+        program.emit_insn(Insn::Next {
+            cursor_id: in_loop.ephemeral_cursor_id,
+            pc_if_next: in_loop.outer_loop_start,
+            fullscan: false,
+            is_index: false,
+        });
+    }
 }
