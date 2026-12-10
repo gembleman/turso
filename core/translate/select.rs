@@ -1,8 +1,8 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    Distinctness, InSeekSource, JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation,
-    OuterQueryReference, QueryDestination, Search, TableReferences, Window,
+    Distinctness, InSeekKey, InSeekSource, JoinOrderMember, NamedWindowBound, NamedWindowDef,
+    Operation, OuterQueryReference, QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
@@ -2370,12 +2370,16 @@ fn count_required_cursors_for_simple_select(plan: &SelectPlan) -> usize {
             Operation::Search(search) => match search {
                 Search::RowidEq { .. } => 1,
                 Search::Seek { index, .. } => 1 + index.is_some() as usize,
-                Search::InSeek { index, source, .. } => match source {
-                    // table cursor + new ephemeral cursor + optional index cursor
-                    InSeekSource::LiteralList { .. } => 2 + index.is_some() as usize,
-                    // table cursor + optional index cursor (ephemeral already counted)
-                    InSeekSource::Subquery { .. } => 1 + index.is_some() as usize,
-                },
+                Search::InSeek { index, key } => {
+                    // table cursor + optional index cursor, plus a new ephemeral
+                    // cursor for each literal list (a subquery already has one)
+                    1 + index.is_some() as usize
+                        + key
+                            .iter()
+                            .filter_map(InSeekKey::source)
+                            .filter(|source| matches!(source, InSeekSource::LiteralList { .. }))
+                            .count()
+                }
             }
             Operation::IndexMethodQuery(_) => 1,
             Operation::HashJoin(_) => 2,

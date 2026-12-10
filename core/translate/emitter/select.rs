@@ -17,7 +17,7 @@ use crate::{
         optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
         order_by::EmitOrderBy,
         plan::{
-            BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
+            BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt, InSeekKey,
             IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
             Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate, SubqueryEvalPhase,
             SubqueryOrigin, SubqueryState, TableReferences,
@@ -1058,9 +1058,9 @@ fn build_materialized_build_input_plan(
                     }
                 }
             }
-            Operation::Search(Search::InSeek { prefix, .. }) => {
-                // The equality prefix can be bound by other tables, like a seek key.
-                for term in prefix {
+            Operation::Search(Search::InSeek { key, .. }) => {
+                // The `=` terms can be bound by other tables, like a seek key.
+                for term in key.iter().filter_map(InSeekKey::eq) {
                     if expr_depends_outside_prefix(&term.expr)? {
                         reset_op = true;
                         break;

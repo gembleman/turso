@@ -11,8 +11,8 @@ use crate::ast;
 use crate::schema::Index;
 use crate::translate::expr::expr_references_any_subquery;
 use crate::translate::optimizer::access_method::{
-    has_in_seek_constraint, AccessMethod, AccessMethodParams, AccessMethodSearch, BranchReadMode,
-    ChosenBtreeCandidate, ChosenInSeekCandidate,
+    has_in_seek_constraint, in_seek_affinity, AccessMethod, AccessMethodParams, AccessMethodSearch,
+    BranchReadMode, ChosenBtreeCandidate,
 };
 use crate::translate::optimizer::constraints::{
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
@@ -29,6 +29,7 @@ use crate::translate::plan::{
     WhereTerm, WhereTermOrigin,
 };
 use crate::translate::planner::{table_mask_from_expr, TableMask};
+use crate::vdbe::affinity::Affinity;
 use crate::Result;
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -282,10 +283,7 @@ fn index_info_for_branch(
     }
 }
 
-fn in_seek_source_from_expr(
-    expr: &ast::Expr,
-    chosen: &ChosenInSeekCandidate,
-) -> Option<InSeekSource> {
+fn in_seek_source_from_expr(expr: &ast::Expr, affinity: Affinity) -> Option<InSeekSource> {
     match expr {
         ast::Expr::InList {
             rhs,
@@ -293,7 +291,7 @@ fn in_seek_source_from_expr(
             not: _not,
         } => Some(InSeekSource::LiteralList {
             values: rhs.iter().map(|e| *e.clone()).collect(),
-            affinity: chosen.affinity,
+            affinity,
         }),
         ast::Expr::SubqueryResult {
             query_type: ast::SubqueryType::In { cursor_id, .. },
@@ -462,17 +460,28 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             BranchReadMode::RowIdOnly,
             false,
         )? {
-            let Some(source) = in_seek_source_from_expr(
-                &branch_terms[chosen_in_seek.constraint_idx].expr,
-                &chosen_in_seek,
-            ) else {
+            let in_constraint = &table_constraints.constraints[chosen_in_seek.key_refs[0]
+                .eq
+                .as_ref()
+                .expect("an IN seek key column has an equality")
+                .constraint_pos];
+            let in_term_idx = in_constraint.where_clause_pos.0;
+            let affinity = in_seek_affinity(
+                self.rhs_table
+                    .btree()
+                    .as_deref()
+                    .expect("a multi-index branch is on a btree table"),
+                in_constraint,
+            );
+            let Some(source) = in_seek_source_from_expr(&branch_terms[in_term_idx].expr, affinity)
+            else {
                 return Ok(None);
             };
             best_branch = Some(MultiIdxBranch {
                 index: chosen_in_seek.index,
                 access: MultiIdxBranchAccess::InSeek {
                     source,
-                    constraint_idx: chosen_in_seek.constraint_idx,
+                    constraint_idx: in_term_idx,
                 },
                 cost: chosen_in_seek.cost,
                 estimated_rows: chosen_in_seek.estimated_rows_per_outer_row,

@@ -4241,22 +4241,49 @@ pub enum Search {
         index: Option<Arc<Index>>,
         seek_def: SeekDef,
     },
-    /// An IN-driven index seek. Iterates an ephemeral B-tree of IN values and
-    /// for each value seeks into the real index (or table, if seek by rowid).
+    /// An IN-driven index seek. Each `IN` iterates an ephemeral B-tree of its
+    /// values, nested in key order, and for each combination of values seeks
+    /// into the real index (or table, if seek by rowid).
     ///
-    /// The IN constrains the index column that follows `prefix`: given
-    /// `CREATE INDEX i ON t (a, b)` and `WHERE a = 1 AND b IN (2, 3)`, the
-    /// prefix is `[a = 1]` and the seeks are for `(1, 2)` and `(1, 3)`.
+    /// `key` holds one term for each leading index column. Given
+    /// `CREATE INDEX i ON t (a, b, c)` and
+    /// `WHERE a = 1 AND b IN (2, 3) AND c IN (4, 5)`, the key is
+    /// `[Eq(1), In(2, 3), In(4, 5)]` and the seeks are for `(1, 2, 4)`,
+    /// `(1, 2, 5)`, `(1, 3, 4)` and `(1, 3, 5)`. At least one term is an `IN`.
     InSeek {
         index: Option<Arc<Index>>,
-        source: InSeekSource,
-        prefix: Vec<InSeekPrefix>,
+        key: Vec<InSeekKey>,
     },
 }
 
-/// An equality on a leading index column that an IN seek holds fixed.
+/// The constraint of one leading index column in an IN seek.
 #[derive(Clone, Debug)]
-pub struct InSeekPrefix {
+pub enum InSeekKey {
+    /// The column equals one value.
+    Eq(InSeekEq),
+    /// The column equals one of the values of the source.
+    In(InSeekSource),
+}
+
+impl InSeekKey {
+    pub fn eq(&self) -> Option<&InSeekEq> {
+        match self {
+            InSeekKey::Eq(eq) => Some(eq),
+            InSeekKey::In(_) => None,
+        }
+    }
+
+    pub fn source(&self) -> Option<&InSeekSource> {
+        match self {
+            InSeekKey::In(source) => Some(source),
+            InSeekKey::Eq(_) => None,
+        }
+    }
+}
+
+/// An equality on an index column that an IN seek holds fixed.
+#[derive(Clone, Debug)]
+pub struct InSeekEq {
     /// The value the column must equal.
     pub expr: ast::Expr,
     /// The affinity applied to `expr` before it is compared with the column.

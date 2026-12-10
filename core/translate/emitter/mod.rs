@@ -1143,9 +1143,16 @@ pub struct TranslateCtx<'a> {
     pub unsafe_testing: bool,
 }
 
-/// Metadata for the two-level loop emitted by `Search::InSeek`.
+/// Metadata for the nested loops emitted by `Search::InSeek`.
 #[derive(Debug)]
 pub struct InSeekMetadata {
+    /// One loop for each `IN` term of the key, outermost first.
+    pub loops: Vec<InSeekLoop>,
+}
+
+/// The loop over the values of one `IN` term.
+#[derive(Debug)]
+pub struct InSeekLoop {
     pub ephemeral_cursor_id: CursorID,
     pub outer_loop_start: BranchOffset,
     pub next_val_label: BranchOffset,

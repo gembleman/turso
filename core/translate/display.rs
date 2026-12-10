@@ -42,8 +42,8 @@ pub(crate) fn seek_constraint_annotation(
     }
 }
 
-fn in_seek_constraint_annotation(index: &crate::schema::Index, prefix_len: usize) -> String {
-    let parts = super::eqp::in_seek_constraint_parts(Some(index), prefix_len);
+fn in_seek_constraint_annotation(index: &crate::schema::Index, key_len: usize) -> String {
+    let parts = super::eqp::in_seek_constraint_parts(Some(index), key_len);
     if parts.is_empty() {
         String::new()
     } else {
@@ -197,10 +197,9 @@ impl Display for SelectPlan {
                         }
                         Search::InSeek {
                             index: Some(index),
-                            prefix,
-                            ..
+                            key,
                         } => {
-                            let constraint = in_seek_constraint_annotation(index, prefix.len());
+                            let constraint = in_seek_constraint_annotation(index, key.len());
                             let covering = if reference.utilizes_covering_index() {
                                 "COVERING "
                             } else {
@@ -312,10 +311,9 @@ impl Display for DeletePlan {
                     }
                     Search::InSeek {
                         index: Some(index),
-                        prefix,
-                        ..
+                        key,
                     } => {
-                        let constraint = in_seek_constraint_annotation(index, prefix.len());
+                        let constraint = in_seek_constraint_annotation(index, key.len());
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",
@@ -435,10 +433,9 @@ impl fmt::Display for UpdatePlan {
                     }
                     Search::InSeek {
                         index: Some(index),
-                        prefix,
-                        ..
+                        key,
                     } => {
-                        let constraint = in_seek_constraint_annotation(index, prefix.len());
+                        let constraint = in_seek_constraint_annotation(index, key.len());
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",

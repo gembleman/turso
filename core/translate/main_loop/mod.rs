@@ -15,11 +15,11 @@ use super::{
     optimizer::{constraints::BinaryExprSide, Optimizable},
     order_by::sorter_insert,
     plan::{
-        Aggregate, DistinctCtx, Distinctness, EvalAt, HashJoinOp, HashJoinType, InSeekSource,
-        IterationDirection, JoinOrderMember, JoinedTable, MultiIndexBranchAccess, MultiIndexScanOp,
-        NonFromClauseSubquery, Operation, QueryDestination, Scan, Search, SeekDef, SeekKey,
-        SeekKeyComponent, SelectPlan, SetOperation, SubqueryEvalPhase, SubqueryState,
-        TableReferences, UnmatchedRightRowsPlan, WhereTerm,
+        Aggregate, DistinctCtx, Distinctness, EvalAt, HashJoinOp, HashJoinType, InSeekKey,
+        InSeekSource, IterationDirection, JoinOrderMember, JoinedTable, MultiIndexBranchAccess,
+        MultiIndexScanOp, NonFromClauseSubquery, Operation, QueryDestination, Scan, Search,
+        SeekDef, SeekKey, SeekKeyComponent, SelectPlan, SetOperation, SubqueryEvalPhase,
+        SubqueryState, TableReferences, UnmatchedRightRowsPlan, WhereTerm,
     },
 };
 use crate::{

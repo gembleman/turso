@@ -676,18 +676,13 @@ pub(super) fn emit_table_read_start(
                         }
                     }
                 }
-                Search::InSeek {
-                    index,
-                    source,
-                    prefix,
-                } => {
+                Search::InSeek { index, key } => {
                     let meta = emit_in_seek_start(
                         program,
                         table_references,
                         &t_ctx.resolver,
                         index.as_ref(),
-                        source,
-                        prefix,
+                        key,
                         table_cursor_id,
                         index_cursor_id,
                         loop_start,

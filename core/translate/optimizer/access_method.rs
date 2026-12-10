@@ -16,7 +16,7 @@ use crate::translate::expr_context::ExprContext;
 use crate::translate::optimizer::constraints::{
     convert_to_vtab_constraint, ordered_ephemeral_key_columns, partial_index,
     partial_index_predicate_terms, BinaryExprSide, Constraint, ConstraintOperator,
-    RangeConstraintRef,
+    ConstraintUseCandidate, EqConstraintRef, RangeConstraintRef,
 };
 use crate::translate::optimizer::cost::{
     index_stat, rows_per_leaf_page_for_index, RowCountEstimate,
@@ -31,7 +31,7 @@ use crate::util::exprs_are_equivalent;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::hash_table::DEFAULT_MEM_BUDGET;
 use crate::{
-    schema::{FromClauseSubquery, Index, IndexColumn, Table},
+    schema::{BTreeTable, FromClauseSubquery, Index, IndexColumn, Table},
     translate::plan::{IndexMethodQuery, IterationDirection, JoinOrderMember, JoinedTable},
     vtab::VirtualTable,
     LimboError, Result,
@@ -40,7 +40,7 @@ use crate::{
 use super::{
     constraints::{
         fill_usable_constraints_for_lhs_mask, usable_constraints_for_join_order,
-        usable_constraints_for_lhs_mask, ConstraintRef, TableConstraints,
+        usable_constraints_for_lhs_mask, TableConstraints,
     },
     cost::{
         estimate_btree_depth, estimate_cost_for_scan_or_seek, estimate_ephemeral_index_build_cost,
@@ -147,10 +147,9 @@ pub enum AccessMethodParams {
     /// IN-list driven index seek.
     InSeek {
         index: Option<Arc<Index>>,
-        affinity: Affinity,
-        where_term_idx: usize,
-        /// Equalities on the index columns before the one the IN constrains.
-        prefix_refs: Vec<RangeConstraintRef>,
+        /// One reference for each leading index column of the seek key. Its
+        /// equality is an `=` or an `IN`, and at least one is an `IN`.
+        key_refs: Vec<RangeConstraintRef>,
     },
 }
 
@@ -195,18 +194,16 @@ impl ChosenBtreeCandidate {
 #[derive(Debug, Clone)]
 pub(super) struct ChosenInSeekCandidate {
     pub(super) index: Option<Arc<Index>>,
-    pub(super) affinity: Affinity,
-    pub(super) constraint_idx: usize,
-    /// Equalities on the index columns before the one the IN constrains.
-    pub(super) prefix_refs: SmallVec<[RangeConstraintRef; 2]>,
+    /// See [`AccessMethodParams::InSeek`].
+    pub(super) key_refs: SmallVec<[RangeConstraintRef; 4]>,
     pub(super) cost: Cost,
     /// The cost of sorting the rows when the plain btree access it would
     /// replace returns them in the order `ORDER BY` asks for. The IN values
     /// are not read in index order, so the sort cannot be skipped.
     pub(super) sort_penalty: Cost,
     pub(super) estimated_rows_per_outer_row: f64,
-    /// The index has no ANALYZE stats and an equality prefix, so the cost
-    /// comparison with the prefix seek does not apply (see
+    /// The index has no ANALYZE stats and the key starts with an `=`, so the cost
+    /// comparison with the seek on those leading equalities does not apply (see
     /// `choose_best_in_seek_candidate`).
     pub(super) without_stats: bool,
 }
@@ -652,7 +649,7 @@ impl AccessMethodSearch<'_, '_> {
             params,
             ..
         } = *planning_context;
-        let Table::BTree(btree) = &rhs_table.table else {
+        let Table::BTree(_) = &rhs_table.table else {
             return Err(LimboError::InternalError(
                 "consider_in_seek_access_method called on non-BTree table".into(),
             ));
@@ -668,32 +665,62 @@ impl AccessMethodSearch<'_, '_> {
         let mut without_stats_in_seek = None;
         let mut without_stats_cost = Cost(f64::INFINITY);
         let may_null_extend = table_references.outer_join_may_null_extend(rhs_table.internal_id);
+        let rowid_only = matches!(read_mode, BranchReadMode::RowIdOnly);
 
         for candidate in rhs_constraints.candidates.iter() {
-            // The equalities that fix the leading index columns. The IN constrains
-            // the column after them.
-            let eq_prefix = match (&candidate.index, read_mode) {
-                (Some(_), BranchReadMode::FullRow) => in_seek_eq_prefix(
-                    rhs_constraints,
-                    &candidate.refs,
-                    lhs_mask,
-                    join_order.last().unwrap().original_idx,
-                ),
-                _ => SmallVec::new(),
-            };
-            let in_col_pos = eq_prefix.len();
-            // An expression column has no position in the table.
-            let in_index_col = candidate
-                .index
-                .as_ref()
-                .and_then(|idx| idx.columns.get(in_col_pos))
-                .filter(|col| col.expression().is_none());
-            let in_col_table_pos = in_index_col.map(|col| col.pos_in_table);
+            // Only a full row read of an index takes `=` columns and more than
+            // one column; a multi-index branch seeks the first column.
+            let key_refs_of_candidate = in_seek_key_refs(
+                rhs_constraints,
+                candidate,
+                lhs_mask,
+                join_order.last().unwrap().original_idx,
+                !rowid_only && candidate.index.is_some(),
+                |constraint, col_pos| {
+                    if !constraint.outer_join_compatible {
+                        return false;
+                    }
+                    // If an outer join can null-extend this table, a WHERE-clause
+                    // IN term must stay a plain filter so it also runs on the
+                    // null-extended rows; driving the seek from it would skip them
+                    // (#8753). ON-clause terms only define what a match is, so they
+                    // can still drive the seek.
+                    let term = &where_clause[constraint.where_clause_pos.0];
+                    if may_null_extend
+                        && term.origin.join_origin()
+                            != Some(JoinOrigin::Outer(rhs_table.internal_id))
+                    {
+                        return false;
+                    }
+                    let Some(index) = &candidate.index else {
+                        return constraint.is_rowid;
+                    };
+                    let Some(table_col_pos) = constraint.table_col_pos else {
+                        return false;
+                    };
+                    let index_column = &index.columns[col_pos];
+                    // The seek compares with the index's collation, and `open_loop`
+                    // removes duplicate IN values with it, so it must be the
+                    // collation the IN compares with.
+                    !constraint.is_rowid
+                        && index_column.expression().is_none()
+                        && index_column.pos_in_table == table_col_pos
+                        && constraint.index_column_can_serve(index_column)
+                        && constraint.satisfies_index_affinity(
+                            rhs_table.table.columns()[table_col_pos].comparison_affinity(),
+                        )
+                },
+            );
+            if !key_refs_of_candidate
+                .iter()
+                .any(|cref| is_in_ref(&rhs_constraints.constraints, cref))
+            {
+                continue;
+            }
 
-            let rowid_only = matches!(read_mode, BranchReadMode::RowIdOnly);
             // Most candidates have no IN constraint on their first column, so the
-            // index info is made only for the first constraint that can drive
-            // the seek of the candidate.
+            // index info is made only for the first key that can drive the seek of
+            // the candidate.
             let mut index_info = None;
             let make_index_info = || match candidate.index.as_ref() {
                 Some(index) => IndexInfo {
@@ -716,57 +743,21 @@ impl AccessMethodSearch<'_, '_> {
                 },
             };
 
-            for (constraint_pos, constraint) in rhs_constraints.constraints.iter().enumerate() {
-                let ConstraintOperator::In {
-                    not,
-                    estimated_values,
-                } = constraint.operator
-                else {
-                    continue;
-                };
-                if not
-                    || !constraint.outer_join_compatible
-                    || !lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask)
+            // Like SQLite's whereLoopAddBtreeIndex, which adds a loop for each
+            // number of key columns, each key that ends at a column and has an
+            // `IN` is a plan of its own.
+            for key_len in 1..=key_refs_of_candidate.len() {
+                let key_refs = &key_refs_of_candidate[..key_len];
+                if key_refs
+                    .iter()
+                    .all(|cref| !is_in_ref(&rhs_constraints.constraints, cref))
                 {
                     continue;
                 }
-
-                // If an outer join can null-extend this table, a WHERE-clause IN
-                // term must stay a plain filter so it also runs on the
-                // null-extended rows; driving the seek from it would skip them
-                // (#8753). ON-clause terms only define what a match is, so they
-                // can still drive the seek.
-                let term = &where_clause[constraint.where_clause_pos.0];
-                if may_null_extend
-                    && term.origin.join_origin() != Some(JoinOrigin::Outer(rhs_table.internal_id))
-                {
-                    continue;
-                }
-
-                let matches = if candidate.index.is_none() {
-                    constraint.is_rowid
-                } else {
-                    !constraint.is_rowid
-                        && constraint.table_col_pos.is_some()
-                        && constraint.table_col_pos == in_col_table_pos
-                };
-                if !matches {
-                    continue;
-                }
-
-                // The seek compares with the index's collation, and `open_loop`
-                // removes duplicate IN values with it, so it must be the
-                // collation the IN compares with.
-                if let (Some(index), Some(col_pos)) = (&candidate.index, constraint.table_col_pos) {
-                    if !constraint.index_column_can_serve(&index.columns[in_col_pos]) {
-                        continue;
-                    }
-                    let constrained_column = &rhs_table.table.columns()[col_pos];
-                    let idx_aff = constrained_column.comparison_affinity();
-                    if !constraint.satisfies_index_affinity(idx_aff) {
-                        continue;
-                    }
-                }
+                let in_values: f64 = key_refs
+                    .iter()
+                    .filter_map(|cref| in_estimated_values(&rhs_constraints.constraints, cref))
+                    .product();
 
                 let index_info = *index_info.get_or_insert_with(make_index_info);
                 let rows_per_seek = if (index_info.unique && index_info.column_count == 1)
@@ -782,14 +773,13 @@ impl AccessMethodSearch<'_, '_> {
                     estimate_rows_per_in_seek_value(
                         index_info,
                         &rhs_constraints.constraints,
-                        &eq_prefix,
-                        constraint_pos,
+                        key_refs,
                         table_rows.rows,
                         Some(&analyze_ctx),
                         params,
                     )
                 };
-                let seeks = estimated_values * input_cardinality;
+                let seeks = in_values * input_cardinality;
                 let in_cost =
                     estimate_index_cost(base, tree_depth, index_info, seeks, rows_per_seek, params);
                 let sort_penalty = if alternative_is_ordered {
@@ -802,7 +792,7 @@ impl AccessMethodSearch<'_, '_> {
                 // real sqlite_stat1 data, always prefer to use the index". Without
                 // stats our row estimates for the prefix are guesses, so do not
                 // reject the IN seek on them.
-                let without_stats = !eq_prefix.is_empty()
+                let without_stats = !is_in_ref(&rhs_constraints.constraints, &key_refs[0])
                     && candidate.index.as_ref().is_some_and(|index| {
                         index_stat(
                             analyze_stats,
@@ -813,23 +803,17 @@ impl AccessMethodSearch<'_, '_> {
                         .is_none()
                     });
                 let total_cost = in_cost + sort_penalty;
-                let lhs_affinity = if let Some(col_pos) = constraint.table_col_pos {
-                    btree.columns()[col_pos].comparison_affinity()
-                } else {
-                    Affinity::Integer
-                };
-                let affinity = do_comparison_affinity(lhs_affinity, Affinity::None);
                 let candidate_in_seek = ChosenInSeekCandidate {
                     index: candidate.index.clone(),
-                    affinity,
-                    constraint_idx: constraint.where_clause_pos.0,
-                    prefix_refs: eq_prefix.clone(),
+                    key_refs: key_refs.iter().cloned().collect(),
                     cost: in_cost,
                     sort_penalty,
-                    estimated_rows_per_outer_row: if eq_prefix.is_empty() {
+                    estimated_rows_per_outer_row: if key_refs.len() == 1 {
+                        let constraint = &rhs_constraints.constraints
+                            [key_refs[0].eq.as_ref().unwrap().constraint_pos];
                         (constraint.selectivity * base).max(1.0)
                     } else {
-                        (estimated_values * rows_per_seek).max(1.0)
+                        (in_values * rows_per_seek).max(1.0)
                     },
                     without_stats,
                 };
@@ -863,11 +847,10 @@ impl AccessMethodSearch<'_, '_> {
             alternative_is_ordered,
         )?
         .map(|chosen| -> Result<(AccessMethod, Cost, bool)> {
-            let mut consumed_where_terms = consumed_where_terms_from_constraint_refs(
+            let consumed_where_terms = consumed_where_terms_from_constraint_refs(
                 &self.rhs_constraints.constraints,
-                &chosen.prefix_refs,
+                &chosen.key_refs,
             )?;
-            consumed_where_terms.set(chosen.constraint_idx)?;
             Ok((
                 AccessMethod {
                     cost: chosen.cost,
@@ -875,9 +858,7 @@ impl AccessMethodSearch<'_, '_> {
                     consumed_where_terms,
                     params: AccessMethodParams::InSeek {
                         index: chosen.index,
-                        affinity: chosen.affinity,
-                        where_term_idx: chosen.constraint_idx,
-                        prefix_refs: chosen.prefix_refs.into_vec(),
+                        key_refs: chosen.key_refs.into_vec(),
                     },
                 },
                 chosen.sort_penalty,
@@ -1427,29 +1408,115 @@ fn consume_partial_index_predicate_terms(
     Ok(())
 }
 
-/// The leading equalities of an index that an `IN` seek can hold fixed.
+/// The leading index columns that an IN seek can constrain, as a key.
 ///
-/// These are the `=` constraints usable under `lhs_mask` on index columns
-/// `0..n`, before the first column without one. An `IS` equality stops the
-/// prefix: it matches NULL keys, which an IN seek does not.
-fn in_seek_eq_prefix(
+/// For each index column `0..n`, before the first column without one, the key
+/// has an `=` usable under `lhs_mask` or else an `IN` that `in_usable` accepts
+/// for that column (the one with the fewest values). An `=` is only taken when
+/// `allow_eq`, and an `IS` equality stops the key: it matches NULL keys, which
+/// an IN seek does not. Without `allow_eq` the key is the `IN` on the first
+/// column, if any.
+fn in_seek_key_refs(
     rhs_constraints: &TableConstraints,
-    refs: &[ConstraintRef],
+    candidate: &ConstraintUseCandidate,
     lhs_mask: &TableMask,
     rhs_table_idx: usize,
-) -> SmallVec<[RangeConstraintRef; 2]> {
-    let mut prefix = usable_constraints_for_lhs_mask(
-        &rhs_constraints.constraints,
-        refs,
-        lhs_mask,
-        rhs_table_idx,
-    );
-    let len = prefix
-        .iter()
-        .take_while(|cref| cref.eq.as_ref().is_some_and(|eq| !eq.null_matching))
-        .count();
-    prefix.truncate(len);
-    prefix
+    allow_eq: bool,
+    in_usable: impl Fn(&Constraint, usize) -> bool,
+) -> SmallVec<[RangeConstraintRef; 4]> {
+    let constraints = &rhs_constraints.constraints;
+    let mut key = SmallVec::new();
+    let column_count = candidate
+        .index
+        .as_ref()
+        .map_or(1, |index| index.columns.len());
+    let max_len = if allow_eq { column_count } else { 1 };
+    while key.len() < max_len {
+        let col_pos = key.len();
+        let mut eq = None;
+        let mut in_term: Option<(usize, f64)> = None;
+        for (constraint_pos, constraint) in constraints.iter().enumerate() {
+            if constraint.lhs_mask.get(rhs_table_idx)
+                || !lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask)
+            {
+                continue;
+            }
+            match constraint.operator {
+                ConstraintOperator::In {
+                    not: false,
+                    estimated_values,
+                } => {
+                    if in_usable(constraint, col_pos)
+                        && in_term.is_none_or(|(_, values)| estimated_values < values)
+                    {
+                        in_term = Some((constraint_pos, estimated_values));
+                    }
+                }
+                operator => {
+                    if allow_eq
+                        && eq.is_none()
+                        && !constraint.null_matching
+                        && matches!(
+                            operator.as_ast_operator(),
+                            Some(ast::Operator::Equals | ast::Operator::Is)
+                        )
+                        && candidate.refs.iter().any(|c| {
+                            c.constraint_vec_pos == constraint_pos && c.index_col_pos == col_pos
+                        })
+                    {
+                        eq = Some(constraint_pos);
+                    }
+                }
+            }
+        }
+        let Some(constraint_pos) = eq.or(in_term.map(|(pos, _)| pos)) else {
+            break;
+        };
+        let (sort_order, nulls_order) = match &candidate.index {
+            Some(index) => (
+                index.columns[col_pos].order,
+                index.columns[col_pos].effective_nulls_order(),
+            ),
+            None => (SortOrder::Asc, ast::NullsOrder::First),
+        };
+        key.push(RangeConstraintRef {
+            table_col_pos: constraints[constraint_pos].table_col_pos,
+            index_col_pos: col_pos,
+            sort_order,
+            nulls_order,
+            eq: Some(EqConstraintRef {
+                constraint_pos,
+                null_matching: false,
+            }),
+            lower_bound: None,
+            upper_bound: None,
+        });
+    }
+    key
+}
+
+fn is_in_ref(constraints: &[Constraint], cref: &RangeConstraintRef) -> bool {
+    in_estimated_values(constraints, cref).is_some()
+}
+
+fn in_estimated_values(constraints: &[Constraint], cref: &RangeConstraintRef) -> Option<f64> {
+    let eq = cref.eq.as_ref()?;
+    match constraints[eq.constraint_pos].operator {
+        ConstraintOperator::In {
+            estimated_values, ..
+        } => Some(estimated_values),
+        _ => None,
+    }
+}
+
+/// The affinity that the values of an `IN` have when compared with its column.
+pub(super) fn in_seek_affinity(table: &BTreeTable, constraint: &Constraint) -> Affinity {
+    let lhs_affinity = if let Some(col_pos) = constraint.table_col_pos {
+        table.columns()[col_pos].comparison_affinity()
+    } else {
+        Affinity::Integer
+    };
+    do_comparison_affinity(lhs_affinity, Affinity::None)
 }
 
 /// Whether a constraint of the table is an `IN` that can drive an IN seek.
