@@ -1692,7 +1692,7 @@ fn step_inner(
             StepResult::Done => Ok(TursoStatusCode::Done),
             StepResult::Row => Ok(TursoStatusCode::Row),
             StepResult::Busy => Err(TursoError::Busy("database is locked".to_string())),
-            StepResult::Interrupt => Err(TursoError::Interrupt("interrupted".to_string())),
+            StepResult::Interrupt => Err(TursoError::Interrupt(interrupt_message(stmt))),
             StepResult::Yield if async_io && stmt.yielded_cooperatively() => {
                 // The cooperative yield interval elapsed. It waits for no
                 // completion that could wake the task, so wake it here: the
@@ -1717,6 +1717,27 @@ fn step_inner(
             }
         };
     }
+}
+
+/// Longest SQL text copied into a timeout message, so a huge dynamic statement cannot bloat logs.
+const INTERRUPT_SQL_MAX_BYTES: usize = 4096;
+
+fn interrupt_message(stmt: &Statement) -> String {
+    let Some((elapsed, limit)) = stmt.query_timeout_interrupt() else {
+        return "interrupted".to_string();
+    };
+    let sql = stmt.get_sql();
+    let mut end = sql.len().min(INTERRUPT_SQL_MAX_BYTES);
+    while !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    let ellipsis = if end < sql.len() { "…" } else { "" };
+    format!(
+        "interrupted: query timeout after {} ms (limit {} ms): {}{ellipsis}",
+        elapsed.as_millis(),
+        limit.as_millis(),
+        &sql[..end]
+    )
 }
 
 pub struct TursoStatement {
