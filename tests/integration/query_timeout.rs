@@ -48,6 +48,28 @@ fn query_timeout_interrupts_long_running_query(tmp_db: TempDatabase) -> anyhow::
 }
 
 #[turso_macros::test]
+fn query_timeout_interrupt_records_cause(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x INTEGER);")?;
+    for i in 0..200 {
+        conn.execute(format!("INSERT INTO t VALUES ({i});"))?;
+    }
+    conn.set_query_timeout(Duration::from_millis(10));
+    let mut stmt = conn.prepare("SELECT a.x FROM t a, t b, t c, t d, t e;")?;
+    assert!(matches!(
+        run_until_terminal(&mut stmt)?,
+        StepResult::Interrupt
+    ));
+    let (elapsed, limit) = stmt
+        .query_timeout_interrupt()
+        .expect("timeout interrupt must record its cause");
+    assert_eq!(limit, Duration::from_millis(10));
+    assert!(elapsed >= limit, "elapsed {elapsed:?}");
+
+    Ok(())
+}
+
+#[turso_macros::test]
 fn query_timeout_allows_short_running_query(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
     conn.set_query_timeout(Duration::from_millis(10));
