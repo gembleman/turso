@@ -5637,7 +5637,7 @@ pub(super) fn op_program(
                         .statement_times
                         .get_or_insert_with(|| StatementTimes::new(now, connection));
                     statement.set_statement_times(times);
-                    statement.set_query_deadline(state.query_deadline);
+                    statement.set_query_deadline(state.query_deadline, state.query_timeout_armed);
                     let res = statement.step_subprogram_with_caller_registers(
                         &mut state.registers,
                         param_registers,
@@ -5660,6 +5660,9 @@ pub(super) fn op_program(
                             StepResult::Row => continue,
                             StepResult::Interrupt => {
                                 // The subprogram already aborted itself when it stopped.
+                                if state.query_timeout_hit.is_none() {
+                                    state.query_timeout_hit = statement.query_timeout_hit();
+                                }
                                 finish_subprogram(
                                     connection,
                                     state,

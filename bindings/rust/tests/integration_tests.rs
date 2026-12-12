@@ -2895,7 +2895,15 @@ async fn test_query_timeout_interrupts_a_runaway_statement() {
 
     let started = std::time::Instant::now();
     let err = first_row_error(&conn, RUNAWAY_COUNT).await;
-    assert!(matches!(err, Error::Interrupt(_)), "got {err:?}");
+    let Error::Interrupt(message) = &err else {
+        panic!("got {err:?}");
+    };
+    assert!(
+        message.starts_with("interrupted: query timeout after "),
+        "{message}"
+    );
+    assert!(message.contains("(limit 100 ms)"), "{message}");
+    assert!(message.ends_with(RUNAWAY_COUNT), "{message}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 
     // The deadline is per statement: the connection runs the next one normally.
@@ -2960,7 +2968,10 @@ async fn test_progress_handler_interrupts_when_it_returns_true() {
     let started = std::time::Instant::now();
     let err = first_row_error(&conn, RUNAWAY_COUNT).await;
     cancel.join().unwrap();
-    assert!(matches!(err, Error::Interrupt(_)), "got {err:?}");
+    assert!(
+        matches!(&err, Error::Interrupt(m) if m == "interrupted"),
+        "got {err:?}"
+    );
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 
     // Removing the handler lets the next statement run to completion.
@@ -2994,7 +3005,10 @@ async fn test_interrupt_from_another_thread_stops_a_running_statement() {
     let err = first_row_error(&conn, RUNAWAY_COUNT).await;
     done.store(true, std::sync::atomic::Ordering::Release);
     interrupter.join().unwrap();
-    assert!(matches!(err, Error::Interrupt(_)), "got {err:?}");
+    assert!(
+        matches!(&err, Error::Interrupt(m) if m == "interrupted"),
+        "got {err:?}"
+    );
 
     let mut rows = conn.query("SELECT 2", ()).await.unwrap();
     let row = rows.next().await.unwrap().unwrap();
