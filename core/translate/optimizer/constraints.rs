@@ -405,6 +405,7 @@ fn estimate_in_selectivity(in_list_len: f64, row_count: f64, not: bool) -> f64 {
 /// So selectivity = avg_rows_per_key / total_rows
 ///
 /// Falls back to hardcoded estimates when stats are unavailable.
+#[expect(clippy::too_many_arguments)]
 fn estimate_selectivity(
     schema: &Schema,
     table_reference: &JoinedTable,

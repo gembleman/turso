@@ -1469,7 +1469,7 @@ fn in_seek_key_refs(
                 }
             }
         }
-        let Some(constraint_pos) = eq.or(in_term.map(|(pos, _)| pos)) else {
+        let Some(constraint_pos) = eq.or_else(|| in_term.map(|(pos, _)| pos)) else {
             break;
         };
         let (sort_order, nulls_order) = match &candidate.index {
