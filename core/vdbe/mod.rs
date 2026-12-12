@@ -1248,6 +1248,10 @@ pub struct ProgramState {
     /// Per-execution statement deadline derived from the connection query timeout.
     /// `None` means no timeout.
     pub(crate) query_deadline: Option<crate::MonotonicInstant>,
+    /// When the query timeout was armed and its limit; set together with `query_deadline`.
+    pub query_timeout_armed: Option<(crate::MonotonicInstant, std::time::Duration)>,
+    /// Set when the interrupt came from the query timeout and from no other cause.
+    pub query_timeout_hit: Option<QueryTimeoutHit>,
     /// Excludes new root statements while an explicit checkpoint is suspended.
     explicit_checkpoint_guard: Option<crate::connection::ExplicitCheckpointGuard>,
     /// Set once a FULL/RESTART/TRUNCATE checkpoint hit Busy and the opcode is
@@ -1485,6 +1489,8 @@ impl ProgramState {
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
             query_deadline: None,
+            query_timeout_armed: None,
+            query_timeout_hit: None,
             explicit_checkpoint_guard: None,
             checkpoint_busy_fallback: false,
             parameters: Vec::new(),
@@ -1726,6 +1732,8 @@ impl ProgramState {
         self.once.clear();
         self.execution_state = ProgramExecutionState::Init;
         self.query_deadline = None;
+        self.query_timeout_armed = None;
+        self.query_timeout_hit = None;
         self.explicit_checkpoint_guard = None;
         self.checkpoint_busy_fallback = false;
         self.current_time = None;
@@ -2851,6 +2859,13 @@ impl Program {
     }
 }
 
+/// Elapsed time and limit of a statement that the query timeout interrupted.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryTimeoutHit {
+    pub elapsed: std::time::Duration,
+    pub limit: std::time::Duration,
+}
+
 impl Program {
     // `prev_steps` is the vm_steps value at the previous consultation, so the
     // progress handler sees every crossed multiple of its interval.
@@ -2879,6 +2894,18 @@ impl Program {
         let progress_interrupt =
             connection.should_interrupt_for_progress(prev_steps, state.metrics.vm_steps);
         if connection_interrupt || hit_query_deadline || progress_interrupt {
+            if hit_query_deadline
+                && !connection_interrupt
+                && !progress_interrupt
+                && state.query_timeout_hit.is_none()
+            {
+                if let Some((armed, limit)) = state.query_timeout_armed {
+                    state.query_timeout_hit = Some(QueryTimeoutHit {
+                        elapsed: io.current_time_monotonic().duration_since(armed),
+                        limit,
+                    });
+                }
+            }
             state.interrupt();
         }
         state.is_interrupted()
