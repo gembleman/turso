@@ -574,7 +574,9 @@ impl Statement {
         let Some(timeout) = timeout else {
             return;
         };
-        self.state.query_deadline = Some(self.pager.io.current_time_monotonic() + timeout);
+        let now = self.pager.io.current_time_monotonic();
+        self.state.query_deadline = Some(now + timeout);
+        self.state.query_timeout_armed = Some((now, timeout));
     }
 
     fn release_active_root_if_counted(&mut self, statement_failed: bool) {
@@ -819,6 +821,7 @@ impl Statement {
             self.busy = false;
             self.busy_handler_state = None; // Reset busy state on completion
             self.state.query_deadline = None;
+            self.state.query_timeout_armed = None;
 
             // After ANALYZE completes, refresh in-memory stats so planners can use them.
             if self.program.refreshes_analyze_stats {
@@ -1019,8 +1022,17 @@ impl Statement {
 
     /// Makes a trigger or foreign key action stop at the deadline of the
     /// statement that runs it.
-    pub(crate) fn set_query_deadline(&mut self, deadline: Option<crate::MonotonicInstant>) {
+    pub(crate) fn set_query_deadline(
+        &mut self,
+        deadline: Option<crate::MonotonicInstant>,
+        armed: Option<(crate::MonotonicInstant, Duration)>,
+    ) {
         self.state.query_deadline = deadline;
+        self.state.query_timeout_armed = armed;
+    }
+
+    pub(crate) fn query_timeout_hit(&self) -> Option<vdbe::QueryTimeoutHit> {
+        self.state.query_timeout_hit
     }
 
     pub(crate) fn abort_subprogram(&mut self, err: Option<&LimboError>) -> Result<()> {
@@ -1959,6 +1971,13 @@ impl Statement {
 
     pub fn get_sql(&self) -> &str {
         &self.program.sql
+    }
+
+    /// Elapsed time and limit when the last interrupt came from the query timeout alone.
+    pub fn query_timeout_interrupt(&self) -> Option<(Duration, Duration)> {
+        self.state
+            .query_timeout_hit
+            .map(|hit| (hit.elapsed, hit.limit))
     }
 
     pub fn is_busy(&self) -> bool {
