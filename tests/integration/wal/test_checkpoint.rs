@@ -368,10 +368,14 @@ fn test_checkpoint_sync_mode_off_leaves_backfill_unpublished() {
     bulk_inserts(&conn, 8, 2);
 
     let pager = conn.get_pager();
-    let result = pager
-        .io
-        .block(|| pager.checkpoint(CheckpointMode::Full, SyncMode::Off, true))
-        .unwrap();
+    let wal = pager.wal().expect("wal should be present");
+    let result = loop {
+        match wal.checkpoint(&pager, CheckpointMode::Full, SyncMode::Off) {
+            Ok(IOResult::IO(io)) => io.wait(db.io.as_ref()).unwrap(),
+            Ok(IOResult::Done(result)) => break result,
+            Err(err) => panic!("checkpoint should succeed: {err:?}"),
+        }
+    };
     assert!(
         result.wal_total_backfilled > 0,
         "sync-mode-off checkpoint setup should still backfill frames into the DB file"
@@ -379,8 +383,133 @@ fn test_checkpoint_sync_mode_off_leaves_backfill_unpublished() {
     assert_eq!(
         pager.wal_backfill_frame().unwrap(),
         0,
-        "SyncMode::Off must not publish positive nbackfills as durable shared state"
+        "SyncMode::Off must not publish positive nbackfills before the DB file is synced"
     );
+}
+
+#[test]
+fn test_pager_checkpoint_sync_mode_off_syncs_db_before_publishing_backfill() {
+    let (db, _path) = get_database();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("create table test(id integer primary key, value text)")
+        .unwrap();
+    bulk_inserts(&conn, 8, 2);
+
+    let pager = conn.get_pager();
+    let result = pager
+        .io
+        .block(|| pager.checkpoint(CheckpointMode::Full, SyncMode::Off, true))
+        .unwrap();
+    assert!(result.wal_total_backfilled > 0);
+    assert!(
+        result.db_sync_sent,
+        "SyncMode::Off must fsync the DB file before publishing nbackfills"
+    );
+    assert_eq!(
+        pager.wal_backfill_frame().unwrap(),
+        result.wal_total_backfilled,
+        "nbackfills must be published once the DB file is synced, even under SyncMode::Off"
+    );
+}
+
+#[test]
+fn test_sync_mode_off_autocheckpoint_restarts_wal() {
+    let (db, path) = get_database();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("pragma synchronous=off").unwrap();
+    conn.execute("pragma wal_autocheckpoint=200").unwrap();
+    conn.execute("create table test(id integer primary key, value text)")
+        .unwrap();
+    let pager = conn.get_pager();
+    let seq_before = read_wal_header(&path.path().join("test.db-wal")).checkpoint_seq;
+    let mut max_frame_seen = 0;
+    let mut restarted = false;
+    let mut max_published = 0;
+    for _ in 0..3000 {
+        conn.execute("insert into test(value) values (randomblob(64))")
+            .unwrap();
+        let max_frame = pager.wal_max_frame().unwrap();
+        if max_frame < max_frame_seen {
+            restarted = true;
+        }
+        max_frame_seen = max_frame_seen.max(max_frame);
+        max_published = max_published.max(pager.wal_backfill_frame().unwrap());
+    }
+    assert!(
+        max_published > 0,
+        "autocheckpoint under synchronous=off must publish nbackfills"
+    );
+    assert!(
+        restarted,
+        "WAL max frame must drop after an autocheckpoint under synchronous=off, max frame was {max_frame_seen}"
+    );
+    let seq_after = read_wal_header(&path.path().join("test.db-wal")).checkpoint_seq;
+    assert!(
+        seq_after > seq_before,
+        "WAL generation must advance under synchronous=off"
+    );
+    assert!(
+        max_frame_seen < 600,
+        "WAL must stay near the autocheckpoint threshold, max frame was {max_frame_seen}"
+    );
+    assert_eq!(count_test_table(&conn), 3000);
+}
+
+#[test]
+fn test_sync_mode_off_restart_and_truncate_checkpoints() {
+    let (db, path) = get_database();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("create table test(id integer primary key, value text)")
+        .unwrap();
+    let pager = conn.get_pager();
+    bulk_inserts(&conn, 8, 2);
+    let seq_before = read_wal_header(&path.path().join("test.db-wal")).checkpoint_seq;
+    let result = pager
+        .io
+        .block(|| pager.checkpoint(CheckpointMode::Restart, SyncMode::Off, true))
+        .unwrap();
+    assert!(result.wal_total_backfilled > 0);
+    assert!(result.db_sync_sent);
+    bulk_inserts(&conn, 1, 1);
+    let seq_after = read_wal_header(&path.path().join("test.db-wal")).checkpoint_seq;
+    assert_eq!(
+        seq_after,
+        seq_before + 1,
+        "RESTART under synchronous=off must restart the log"
+    );
+
+    bulk_inserts(&conn, 8, 2);
+    let truncated = pager
+        .io
+        .block(|| {
+            pager.checkpoint(
+                CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                },
+                SyncMode::Off,
+                true,
+            )
+        })
+        .unwrap();
+    assert!(
+        truncated.db_sync_sent,
+        "TRUNCATE under SyncMode::Off must fsync the DB file before truncating the WAL"
+    );
+    assert_eq!(pager.wal_state().unwrap().max_frame, 0);
+    assert_eq!(
+        std::fs::metadata(path.path().join("test.db-wal"))
+            .unwrap()
+            .len(),
+        0,
+        "TRUNCATE under synchronous=off must truncate the WAL file"
+    );
+    assert_eq!(count_test_table(&conn), 8 * 2 + 1 + 8 * 2);
 }
 
 #[test]
