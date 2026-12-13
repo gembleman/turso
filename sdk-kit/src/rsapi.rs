@@ -2349,8 +2349,9 @@ mod tests {
 
     #[test]
     pub fn page_codec_is_applied_to_sdk_connections() {
-        let temp_file = tempfile::NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = tempfile::TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
         let codec: Arc<dyn PageCodec> = Arc::new(XorPageCodec {
             mask: 0xa5,
             reserved_bytes: 1,
@@ -3149,7 +3150,7 @@ mod tests {
     #[cfg(feature = "encryption")]
     mod encryption_tests {
         use super::*;
-        use tempfile::NamedTempFile;
+        use tempfile::TempDir;
 
         const TEST_CIPHER: &str = "aes256gcm";
         const TEST_HEXKEY: &str =
@@ -3175,8 +3176,9 @@ mod tests {
 
         #[test]
         fn test_encryption() {
-            let temp_file = NamedTempFile::new().unwrap();
-            let db_path = temp_file.path().to_str().unwrap();
+            let temp_file = TempDir::new().unwrap();
+            let db_path = temp_file.path().join("test.db");
+            let db_path = db_path.to_str().unwrap();
 
             // 1. Create encrypted database and insert data
             {
@@ -3447,13 +3449,18 @@ mod tests {
 
     /// Opens a file database with two connections. The second one gives up on locks after 1ms.
     fn open_holder_and_writer() -> (
-        tempfile::NamedTempFile,
+        tempfile::TempDir,
         Arc<super::TursoConnection>,
         Arc<super::TursoConnection>,
     ) {
-        let temp_file = tempfile::NamedTempFile::new().unwrap();
+        let temp_file = tempfile::TempDir::new().unwrap();
         let mut config = config_with_features(None);
-        config.path = temp_file.path().to_str().unwrap().to_string();
+        config.path = temp_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
         let db = TursoDatabase::new(config);
         let _ = db.open().unwrap();
         let holder = db.connect().unwrap();
