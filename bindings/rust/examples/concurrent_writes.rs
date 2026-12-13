@@ -6,7 +6,7 @@
 //! error and must roll back and retry.
 
 use rand::Rng;
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 use turso::{Builder, Error};
 
 fn is_retryable(e: &Error) -> bool {
@@ -16,8 +16,8 @@ fn is_retryable(e: &Error) -> bool {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let tmp = NamedTempFile::new().expect("failed to create temp file");
-    let db = Builder::new_local(tmp.path().to_str().unwrap())
+    let tmp = TempDir::new().expect("failed to create temp file");
+    let db = Builder::new_local(tmp.path().join("test.db").to_str().unwrap())
         .build()
         .await?;
 
