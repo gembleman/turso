@@ -163,6 +163,41 @@ fn checkpoint_backfill_crash_under_synchronous_full_control() -> anyhow::Result<
     run_checkpoint_crash_scenario("FULL")
 }
 
+#[test]
+fn off_checkpoint_with_failed_db_sync_leaves_backfill_unpublished() -> anyhow::Result<()> {
+    let db_path_sim = "off-checkpoint-failed-db-sync.db";
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        db_path_sim,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("PRAGMA synchronous=OFF")?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
+    for i in 0..16 {
+        conn.execute(format!("INSERT INTO t VALUES({i}, 'x')"))?;
+    }
+    let pager = conn.get_pager();
+    assert_eq!(pager.wal_backfill_frame(), Some(0));
+
+    io.fail_next_sync(db_path_sim, SyncFailure::Completion);
+    let result = conn.execute("PRAGMA wal_checkpoint(PASSIVE)");
+    assert!(
+        result.is_err(),
+        "a checkpoint whose DB file sync failed must report the failure"
+    );
+    assert_eq!(
+        pager.wal_backfill_frame(),
+        Some(0),
+        "synchronous=OFF must not publish nbackfills when the DB file sync failed"
+    );
+    Ok(())
+}
+
 /// Under `synchronous=FULL`, a commit that follows a WAL-resetting checkpoint
 /// must fsync the WAL before COMMIT returns. The checkpoint's own WAL fsync
 /// clears the WAL dirty flag, so a commit fsync gated on that flag alone is
