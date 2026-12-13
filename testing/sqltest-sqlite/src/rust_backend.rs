@@ -7,13 +7,13 @@ use sqltest::format_real::format_real;
 use sqltest::{
     backends::{
         BackendError, DatabaseFileHandle, DatabaseInstance, DefaultDatabaseResolver, QueryResult,
-        SqlBackend,
+        SqlBackend, TEMP_DB_FILE,
     },
     parser::ast::{Backend, Capability, DatabaseConfig, DatabaseLocation},
 };
 use std::collections::HashSet;
 use std::sync::Arc;
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 use turso::{Builder, Connection, Database, Value};
 use turso_ast::{Cmd, Stmt};
 
@@ -102,9 +102,9 @@ impl SqlBackend for RustBackend {
         let (db_path, temp_file) = match &config.location {
             DatabaseLocation::Memory => (":memory:".to_string(), None),
             DatabaseLocation::TempFile => {
-                let temp = NamedTempFile::new()
-                    .map_err(|e| BackendError::CreateDatabase(e.to_string()))?;
-                let path = temp.path().to_string_lossy().to_string();
+                let temp =
+                    TempDir::new().map_err(|e| BackendError::CreateDatabase(e.to_string()))?;
+                let path = temp.path().join(TEMP_DB_FILE).to_string_lossy().to_string();
                 (path, Some(temp))
             }
             DatabaseLocation::Path(path) => (path.to_string_lossy().to_string(), None),
@@ -149,7 +149,7 @@ impl SqlBackend for RustBackend {
         Ok(Box::new(RustDatabaseInstance {
             _db: db,
             conn,
-            _temp_file: temp_file,
+            _temp_dir: temp_file,
         }))
     }
 }
@@ -160,8 +160,8 @@ struct RustDatabaseInstance {
     _db: Database,
     /// The connection to execute queries on
     conn: Connection,
-    /// Keep temp file alive - deleted when dropped
-    _temp_file: Option<NamedTempFile>,
+    /// Keep the temp dir alive; dropping it removes the db and its sidecars
+    _temp_dir: Option<TempDir>,
 }
 
 struct MaterializedViewComparison {
@@ -440,7 +440,7 @@ impl DatabaseInstance for RustDatabaseInstance {
 
     async fn close(self: Box<Self>) -> Result<DatabaseFileHandle, BackendError> {
         // Connection and database are dropped automatically
-        match self._temp_file {
+        match self._temp_dir {
             Some(tf) => Ok(DatabaseFileHandle::temp(tf)),
             None => Ok(DatabaseFileHandle::none()),
         }
