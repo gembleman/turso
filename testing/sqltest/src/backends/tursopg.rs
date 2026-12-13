@@ -1,3 +1,4 @@
+use super::TEMP_DB_FILE;
 use super::pg_connection::PgConnection;
 use super::{BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend};
 use crate::backends::DefaultDatabaseResolver;
@@ -7,7 +8,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 use turso_pg_client::ConnParams;
 
 /// How long to wait for a spawned tursopg server to accept connections.
@@ -149,7 +150,7 @@ impl SqlBackend for TursopgBackend {
         Ok(Box::new(TursopgDatabaseInstance {
             child,
             conn,
-            _temp_file: temp_file,
+            _temp_dir: temp_file,
         }))
     }
 }
@@ -159,13 +160,12 @@ impl SqlBackend for TursopgBackend {
 pub fn database_path(
     config: &DatabaseConfig,
     default_db_resolver: Option<&dyn DefaultDatabaseResolver>,
-) -> Result<(String, Option<NamedTempFile>), BackendError> {
+) -> Result<(String, Option<TempDir>), BackendError> {
     Ok(match &config.location {
         DatabaseLocation::Memory => (":memory:".to_string(), None),
         DatabaseLocation::TempFile => {
-            let temp =
-                NamedTempFile::new().map_err(|e| BackendError::CreateDatabase(e.to_string()))?;
-            let path = temp.path().to_string_lossy().to_string();
+            let temp = TempDir::new().map_err(|e| BackendError::CreateDatabase(e.to_string()))?;
+            let path = temp.path().join(TEMP_DB_FILE).to_string_lossy().to_string();
             (path, Some(temp))
         }
         DatabaseLocation::Path(path) => (path.to_string_lossy().to_string(), None),
@@ -214,8 +214,8 @@ struct TursopgDatabaseInstance {
     child: tokio::process::Child,
     /// The single connection to the server.
     conn: PgConnection,
-    /// Keep temp file alive - it's deleted when this is dropped
-    _temp_file: Option<NamedTempFile>,
+    /// Keep the temp dir alive; dropping it removes the db and its -wal/-log siblings
+    _temp_dir: Option<TempDir>,
 }
 
 #[async_trait]
@@ -226,7 +226,7 @@ impl DatabaseInstance for TursopgDatabaseInstance {
 
     async fn close(mut self: Box<Self>) -> Result<DatabaseFileHandle, BackendError> {
         let _ = self.child.kill().await;
-        match self._temp_file {
+        match self._temp_dir {
             Some(tf) => Ok(DatabaseFileHandle::temp(tf)),
             None => Ok(DatabaseFileHandle::none()),
         }

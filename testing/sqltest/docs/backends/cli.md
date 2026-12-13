@@ -54,7 +54,7 @@ db.close().await?;
 ### Database Creation
 
 1. For `:memory:` databases: Use the CLI with `:memory:` path
-2. For `:temp:` databases: Create a temp file and use it as the database path
+2. For `:temp:` databases: Create a temp directory and use `test.db` inside it as the database path
 3. For readonly databases: Open the existing file in read-only mode
 
 ### Query Execution
@@ -144,7 +144,7 @@ pub struct CliDatabaseInstance {
     db_path: String,
     readonly: bool,
     timeout: Duration,
-    _temp_file: Option<NamedTempFile>,  // Keeps temp file alive
+    _temp_dir: Option<TempDir>,  // Keeps temp file alive
 }
 ```
 
@@ -152,7 +152,7 @@ pub struct CliDatabaseInstance {
 
 1. **Setup Buffering for Memory Databases**: For `:memory:` databases, `execute_setup()` buffers SQL instead of executing immediately. This is necessary because each CLI invocation creates a fresh in-memory database. The buffered SQL is combined with the test query in `execute()`.
 
-2. **Temp File Lifetime**: The `_temp_file` field keeps the `NamedTempFile` alive for the duration of the database instance. The underscore prefix indicates it's intentionally unused directly - its presence prevents the temp file from being deleted prematurely.
+2. **Temp Dir Lifetime**: The `_temp_dir` field keeps the `TempDir` alive for the duration of the database instance. The underscore prefix indicates it's intentionally unused directly - its presence prevents the temp file from being deleted prematurely.
 
 3. **Stdin/Stdout Communication**: SQL is written to stdin, then stdin is closed to signal end of input. Results are read from stdout after process completion. The `-q` flag suppresses the banner output.
 
