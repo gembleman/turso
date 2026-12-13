@@ -380,8 +380,9 @@ mod tests {
     #[test]
     fn test_sqlite3_bind_int() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -457,8 +458,9 @@ mod tests {
     #[test]
     fn test_sqlite3_bind_parameter_name_and_count() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -513,8 +515,9 @@ mod tests {
     #[test]
     fn test_sqlite3_bind_parameter_count_sparse_positional() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -547,8 +550,9 @@ mod tests {
     #[test]
     fn test_sqlite3_last_insert_rowid() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = std::ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -609,8 +613,9 @@ mod tests {
     #[test]
     fn test_sqlite3_column_name() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = std::ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -733,8 +738,9 @@ mod tests {
     #[test]
     fn test_sqlite3_bind_text() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -829,8 +835,9 @@ mod tests {
     #[test]
     fn test_sqlite3_bind_blob() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -925,8 +932,9 @@ mod tests {
     #[test]
     fn test_sqlite3_bind_blob_negative_len_is_misuse() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -994,8 +1002,9 @@ mod tests {
     #[test]
     fn test_sqlite3_column_type() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = std::ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1056,8 +1065,9 @@ mod tests {
     #[test]
     fn test_sqlite3_column_decltype() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = std::ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1117,8 +1127,9 @@ mod tests {
     #[test]
     fn test_exec_multi_statement_dml() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1158,8 +1169,9 @@ mod tests {
     #[test]
     fn test_exec_multi_statement_with_semicolons_in_strings() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1209,8 +1221,9 @@ mod tests {
     #[test]
     fn test_exec_multi_statement_with_escaped_quotes() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1285,8 +1298,9 @@ mod tests {
                 0 // Continue
             }
 
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1337,8 +1351,9 @@ mod tests {
                 0
             }
 
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1387,8 +1402,9 @@ mod tests {
                 0
             }
 
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1426,8 +1442,9 @@ mod tests {
     #[test]
     fn test_exec_error_stops_execution() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1492,8 +1509,9 @@ mod tests {
     #[test]
     fn test_exec_empty_statements() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1529,8 +1547,9 @@ mod tests {
     #[test]
     fn test_exec_with_comments() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1603,8 +1622,9 @@ mod tests {
     #[test]
     fn test_exec_nested_quotes() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1661,8 +1681,9 @@ mod tests {
     #[test]
     fn test_exec_transaction_rollback() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1703,8 +1724,9 @@ mod tests {
     #[test]
     fn test_exec_with_pragma() {
         unsafe {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1781,8 +1803,9 @@ mod tests {
                 0
             }
 
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1835,8 +1858,9 @@ mod tests {
                 0
             }
 
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -1918,8 +1942,8 @@ mod tests {
         #[test]
         fn test_wal_frame_count() {
             unsafe {
-                let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-                let path = temp_file.path();
+                let temp_file = tempfile::TempDir::new().unwrap();
+                let path = temp_file.path().join("test.db");
                 let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
                 let mut db = ptr::null_mut();
                 assert_eq!(sqlite3_open(c_path.as_ptr(), &mut db), SQLITE_OK);
@@ -1965,8 +1989,8 @@ mod tests {
         fn test_read_frame() {
             unsafe {
                 let mut db = ptr::null_mut();
-                let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-                let path = temp_file.path();
+                let temp_file = tempfile::TempDir::new().unwrap();
+                let path = temp_file.path().join("test.db");
                 let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
                 assert_eq!(sqlite3_open(c_path.as_ptr(), &mut db), SQLITE_OK);
                 // Create a table and insert a row.
@@ -2014,10 +2038,10 @@ mod tests {
 
         #[test]
         fn test_disable_wal_checkpoint() {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
             unsafe {
                 let mut db = ptr::null_mut();
-                let path = temp_file.path();
+                let path = temp_file.path().join("test.db");
                 let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
                 assert_eq!(sqlite3_open(c_path.as_ptr(), &mut db), SQLITE_OK);
                 // Create a table and insert a row.
@@ -2063,14 +2087,14 @@ mod tests {
                 );
                 assert_eq!(sqlite3_close(db), SQLITE_OK);
             }
-            let mut wal_path = temp_file.path().to_path_buf();
+            let mut wal_path = temp_file.path().join("test.db");
             assert!(wal_path.set_extension("db-wal"));
             std::fs::remove_file(wal_path.clone()).unwrap();
 
             {
                 let mut db = ptr::null_mut();
                 unsafe {
-                    let path = temp_file.path();
+                    let path = temp_file.path().join("test.db");
                     let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
                     assert_eq!(sqlite3_open(c_path.as_ptr(), &mut db), SQLITE_OK);
                     assert_eq!(libsql_wal_disable_checkpoint(db), SQLITE_OK);
@@ -2095,7 +2119,7 @@ mod tests {
             std::fs::remove_file(wal_path).unwrap();
             let mut db = ptr::null_mut();
             unsafe {
-                let path = temp_file.path();
+                let path = temp_file.path().join("test.db");
                 let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
                 assert_eq!(sqlite3_open(c_path.as_ptr(), &mut db), SQLITE_OK);
                 // Insert at least 1000 rows to go over checkpoint threshold.
@@ -2121,8 +2145,10 @@ mod tests {
         #[test]
         fn test_get_autocommit() {
             unsafe {
-                let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-                let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+                let temp_file = tempfile::TempDir::new().unwrap();
+                let path =
+                    std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap())
+                        .unwrap();
                 let mut db = ptr::null_mut();
                 assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -2199,10 +2225,10 @@ mod tests {
 
         #[test]
         fn test_wal_checkpoint() {
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
             unsafe {
                 let mut db = ptr::null_mut();
-                let path = temp_file.path();
+                let path = temp_file.path().join("test.db");
                 let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
                 assert_eq!(sqlite3_open(c_path.as_ptr(), &mut db), SQLITE_OK);
                 // Create a table and insert a row.
@@ -2248,14 +2274,14 @@ mod tests {
                 );
                 assert_eq!(sqlite3_close(db), SQLITE_OK);
             }
-            let mut wal_path = temp_file.path().to_path_buf();
+            let mut wal_path = temp_file.path().join("test.db");
             assert!(wal_path.set_extension("db-wal"));
             std::fs::remove_file(wal_path.clone()).unwrap();
 
             {
                 let mut db = ptr::null_mut();
                 unsafe {
-                    let path = temp_file.path();
+                    let path = temp_file.path().join("test.db");
                     let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
                     assert_eq!(sqlite3_open(c_path.as_ptr(), &mut db), SQLITE_OK);
                     // Insert at least 1000 rows to go over checkpoint threshold.
@@ -2279,7 +2305,7 @@ mod tests {
             std::fs::remove_file(wal_path).unwrap();
             let mut db = ptr::null_mut();
             unsafe {
-                let path = temp_file.path();
+                let path = temp_file.path().join("test.db");
                 let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
                 assert_eq!(sqlite3_open(c_path.as_ptr(), &mut db), SQLITE_OK);
                 // Insert at least 1000 rows to go over checkpoint threshold.
@@ -2423,8 +2449,9 @@ mod tests {
             assert_eq!(sqlite3_close(db), SQLITE_OK);
 
             // Open a file-backed database
-            let temp_file = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-            let path = std::ffi::CString::new(temp_file.path().to_str().unwrap()).unwrap();
+            let temp_file = tempfile::TempDir::new().unwrap();
+            let path =
+                std::ffi::CString::new(temp_file.path().join("test.db").to_str().unwrap()).unwrap();
             let mut db = ptr::null_mut();
             assert_eq!(sqlite3_open(path.as_ptr(), &mut db), SQLITE_OK);
 
@@ -2434,7 +2461,10 @@ mod tests {
             let filename_pathbuf =
                 std::fs::canonicalize(std::ffi::CStr::from_ptr(filename).to_str().unwrap())
                     .unwrap();
-            assert_eq!(filename_pathbuf, temp_file.path().canonicalize().unwrap());
+            assert_eq!(
+                filename_pathbuf,
+                temp_file.path().join("test.db").canonicalize().unwrap()
+            );
 
             // Test with NULL database name (defaults to main)
             let filename_default = sqlite3_db_filename(db, ptr::null());
