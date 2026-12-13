@@ -697,12 +697,13 @@ pub struct Transaction {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use tempfile::TempDir;
 
     #[tokio::test]
     async fn test_database_persistence() -> Result<()> {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         // First, create the database, a table, and insert some data
         {
@@ -740,8 +741,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_database_persistence_many_frames() -> Result<()> {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         const NUM_INSERTS: usize = 100;
         const TARGET_STRING_LEN: usize = 1024; // 1KB
@@ -878,8 +880,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_database_persistence_write_one_frame_many_times() -> Result<()> {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         for i in 0..100 {
             {
@@ -986,8 +989,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_builder_experimental_autovacuum() -> Result<()> {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         {
             let db = Builder::new_local(db_path)
