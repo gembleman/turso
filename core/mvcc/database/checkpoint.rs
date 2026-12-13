@@ -3448,13 +3448,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             CheckpointState::SyncDbFile => {
                 // Fsync DB before WAL truncate / publish_backfill (pager PublishBackfill order).
                 // Crash after truncate but before fsync would lose checkpointed data.
-                if self.sync_mode == SyncMode::Off {
-                    tracing::debug!("Skipping fsync of database file (synchronous=off)");
-                    self.finish_wal_checkpoint_after_db_sync()?;
-                    self.state = CheckpointState::TruncateLogicalLog;
-                    return Ok(TransitionResult::Continue);
-                }
-
                 let checkpoint_result = self
                     .checkpoint_result
                     .as_mut()
