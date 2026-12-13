@@ -374,10 +374,13 @@ Controls the fsync behavior for durability guarantees.
 
 ```sql
 PRAGMA synchronous;
-PRAGMA synchronous = OFF;    -- no fsync (fastest, risk of corruption on crash)
+PRAGMA synchronous = OFF;    -- no fsync on commit (fastest, risk of corruption on crash)
 PRAGMA synchronous = NORMAL; -- no fsync on commit, fsync at checkpoint
 PRAGMA synchronous = FULL;   -- fsync after every transaction (safest)
 ```
+
+`OFF` skips the syncs at commit. A checkpoint that copies frames into the database
+file still syncs the database file before the WAL is reused or truncated.
 
 Turso accepts `OFF`, `NORMAL`, and `FULL`, by name or by number (`0`, `1`, `2`).
 Anything else becomes `FULL`. `PRAGMA synchronous;` returns the number of the mode

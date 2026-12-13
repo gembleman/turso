@@ -1370,14 +1370,13 @@ enum CheckpointPhase {
     },
     /// Truncate the database file if everything was backfilled and file is larger than expected.
     TruncateDbFile {
-        sync_mode: crate::SyncMode,
         clear_page_cache: bool,
         /// Read of the database header from the DB file. The checkpointer must not read
         /// page 1 through the pager: its connection can hold an old WAL snapshot, and
         /// page 1 in that snapshot can have an old database_size.
         db_header_read: Option<PendingCheckpointDbIdentityRead>,
     },
-    /// Sync the database file after checkpoint (if sync_mode != Off and we backfilled any frames from the WAL).
+    /// Sync the database file after checkpoint (if we backfilled any frames from the WAL).
     SyncDbFile { clear_page_cache: bool },
     /// Read the synced database header before installing the durable backfill proof.
     ReadDbIdentity {
@@ -5520,13 +5519,10 @@ impl Pager {
                         && res.should_truncate()
                     {
                         state.phase = CheckpointPhase::TruncateDbFile {
-                            sync_mode,
                             clear_page_cache,
                             db_header_read: None,
                         };
-                    } else if res.wal_checkpoint_backfilled == 0
-                        || sync_mode == crate::SyncMode::Off
-                    {
+                    } else if res.wal_checkpoint_backfilled == 0 {
                         state.phase = phase_after_durable_backfill(mode, clear_page_cache);
                     } else {
                         state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
@@ -5534,7 +5530,6 @@ impl Pager {
                     state.result = Some(Box::new(res));
                 }
                 CheckpointPhase::TruncateDbFile {
-                    sync_mode,
                     clear_page_cache,
                     db_header_read,
                 } => {
@@ -5555,7 +5550,7 @@ impl Pager {
                             .result
                             .as_ref()
                             .is_some_and(|r| r.wal_checkpoint_backfilled > 0 || r.db_truncate_sent);
-                        if self.truncate_needs_db_sync(sync_mode, wrote_db) {
+                        if self.truncate_needs_db_sync(wrote_db) {
                             // Sync DB first, then SyncDbFile will transition to RestartLog
                             state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                         } else {
@@ -5586,7 +5581,7 @@ impl Pager {
                             .result
                             .as_ref()
                             .is_some_and(|r| r.wal_checkpoint_backfilled > 0 || r.db_truncate_sent);
-                        if self.truncate_needs_db_sync(sync_mode, wrote_db) {
+                        if self.truncate_needs_db_sync(wrote_db) {
                             state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                         } else {
                             state.phase = CheckpointPhase::RestartLog { clear_page_cache };
@@ -5606,7 +5601,6 @@ impl Pager {
                         let c = self.start_db_header_read(&read)?;
                         read.completion = Some(c.clone());
                         self.checkpoint_state.write().phase = CheckpointPhase::TruncateDbFile {
-                            sync_mode,
                             clear_page_cache,
                             db_header_read: Some(read),
                         };
@@ -5630,7 +5624,7 @@ impl Pager {
                             .result
                             .as_ref()
                             .is_some_and(|r| r.wal_checkpoint_backfilled > 0 || r.db_truncate_sent);
-                        if self.truncate_needs_db_sync(sync_mode, wrote_db) {
+                        if self.truncate_needs_db_sync(wrote_db) {
                             // Sync DB first, then SyncDbFile will transition to RestartLog
                             state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                         } else {
@@ -5854,10 +5848,7 @@ impl Pager {
     /// has no frames whose DB copies must become durable first, and the sync would
     /// only fail on a read-only handle. A non-empty WAL file keeps the sync, since an
     /// earlier failed checkpoint may have reset the WAL counters after backfilling.
-    fn truncate_needs_db_sync(&self, sync_mode: crate::SyncMode, wrote_db: bool) -> bool {
-        if sync_mode == crate::SyncMode::Off {
-            return false;
-        }
+    fn truncate_needs_db_sync(&self, wrote_db: bool) -> bool {
         let skippable = !wrote_db
             && self.read_only.load(Ordering::Relaxed)
             && self.wal.as_ref().is_some_and(|wal| wal.is_file_empty());
