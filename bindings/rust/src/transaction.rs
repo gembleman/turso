@@ -499,8 +499,8 @@ mod test {
 
     #[tokio::test]
     async fn test_concurrent_transactions() -> Result<()> {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let db = Builder::new_local(tmp.path().to_str().unwrap())
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Builder::new_local(tmp.path().join("test.db").to_str().unwrap())
             .build()
             .await?;
         let conn = db.connect()?;
