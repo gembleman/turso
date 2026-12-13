@@ -1333,7 +1333,7 @@ mod tests {
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
     use std::sync::Arc;
-    use tempfile::NamedTempFile;
+    use tempfile::TempDir;
     use turso_core::{ConnectOpts, SessionRole};
     use turso_sqlite::SqliteDialect;
 
@@ -1350,11 +1350,11 @@ mod tests {
         kind: QueryKind,
         use_implicit_rowid: bool,
     ) -> Result<ReplayInfo> {
-        let temp_file = NamedTempFile::new().unwrap();
+        let temp_file = TempDir::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(
             io.clone(),
-            temp_file.path().to_str().unwrap(),
+            temp_file.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();
@@ -1519,11 +1519,11 @@ mod tests {
             r#"UPDATE "t" SET "c" = ? WHERE "c" IS ? AND "a" IS ?"#
         );
 
-        let temp_file = NamedTempFile::new().unwrap();
+        let temp_file = TempDir::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(
             io,
-            temp_file.path().to_str().unwrap(),
+            temp_file.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();
@@ -1565,11 +1565,11 @@ mod tests {
     fn test_upsert_predelete_only_for_null_key_components() {
         let ddl = &["CREATE TABLE t (a, b, c, PRIMARY KEY (a, c))"];
         let info = replay_info_for(ddl, "t", QueryKind::Upsert(3), false).unwrap();
-        let temp_file = NamedTempFile::new().unwrap();
+        let temp_file = TempDir::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(
             io,
-            temp_file.path().to_str().unwrap(),
+            temp_file.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();

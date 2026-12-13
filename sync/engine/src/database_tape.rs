@@ -972,7 +972,7 @@ mod tests {
     use turso_core::{ConnectOpts, SessionRole};
     use turso_sqlite::SqliteDialect;
 
-    use tempfile::NamedTempFile;
+    use tempfile::TempDir;
 
     use crate::{
         database_tape::{
@@ -989,8 +989,9 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_connect() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -1030,8 +1031,9 @@ mod tests {
     // only ever used for replay and then dropped, so there is nothing to restore.
     #[test]
     pub fn test_database_replay_session_turns_off_triggers_and_does_not_restore_on_drop() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -1062,8 +1064,9 @@ mod tests {
     // triggers whether the body succeeds or fails.
     #[test]
     pub fn test_replay_without_triggers_restores_on_success() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -1093,8 +1096,9 @@ mod tests {
 
     #[test]
     pub fn test_replay_without_triggers_restores_on_error() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -1126,8 +1130,9 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_stmt_replay_allows_zero_bind_dml() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -1179,8 +1184,9 @@ mod tests {
 
     #[test]
     pub fn test_schema_refresh_create_table_is_idempotent() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -1233,8 +1239,9 @@ mod tests {
 
     #[test]
     pub fn test_implicit_rowid_replay_upserts_primary_key_rows() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -1303,8 +1310,9 @@ mod tests {
 
     #[test]
     pub fn test_implicit_rowid_replay_prefers_explicit_primary_key() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -1385,8 +1393,9 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_composite_primary_key() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -1511,8 +1520,9 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_delete_key_rules() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -1629,8 +1639,9 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_iterate_changes() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -1698,8 +1709,9 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_iterate_changes_in_mvcc_mode() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -1786,8 +1798,9 @@ mod tests {
                 .collect()
         }
 
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -1871,10 +1884,12 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_changes_preserve_rowid() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -1952,10 +1967,12 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_changes_do_not_preserve_rowid() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -2033,10 +2050,12 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_changes_delete() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -2109,10 +2128,12 @@ mod tests {
     /// separate rows.
     #[test]
     pub fn test_database_tape_replay_session_applies_trigger_write_once_no_audit_pk() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -2193,10 +2214,12 @@ mod tests {
     /// rows" fix would get this case wrong.
     #[test]
     pub fn test_database_tape_replay_session_applies_trigger_write_without_the_trigger() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -2293,10 +2316,12 @@ mod tests {
     /// re-firing and hide the bug.
     #[test]
     pub fn test_database_tape_replay_session_applies_trigger_counter_step_once() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -2371,10 +2396,12 @@ mod tests {
     /// already-deleted (or already-cascaded) child row is a no-op.
     #[test]
     pub fn test_database_tape_replay_fk_cascade_delete_is_harmless_on_remote() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
@@ -2455,12 +2482,15 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_schema_changes() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
-        let temp_file3 = NamedTempFile::new().unwrap();
-        let db_path3 = temp_file3.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
+        let temp_file3 = TempDir::new().unwrap();
+        let db_path3 = temp_file3.path().join("test.db");
+        let db_path3 = db_path3.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -2608,10 +2638,12 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_create_index() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -2694,8 +2726,9 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_quoted_create_index_idempotent() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -2771,10 +2804,12 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_alter_table() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -2847,12 +2882,15 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_non_overlapping_updates() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
-        let temp_file3 = NamedTempFile::new().unwrap();
-        let db_path3 = temp_file3.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
+        let temp_file3 = TempDir::new().unwrap();
+        let db_path3 = temp_file3.path().join("test.db");
+        let db_path3 = db_path3.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -2945,12 +2983,15 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_ddl_changes_idempotent() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
-        let temp_file3 = NamedTempFile::new().unwrap();
-        let db_path3 = temp_file3.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
+        let temp_file3 = TempDir::new().unwrap();
+        let db_path3 = temp_file3.path().join("test.db");
+        let db_path3 = db_path3.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -3046,10 +3087,12 @@ mod tests {
     /// Verifies schema has new column and all data rows are correct.
     #[test]
     pub fn test_database_tape_replay_alter_table_add_column_after_inserts() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -3155,10 +3198,12 @@ mod tests {
     /// With the fix, INSERT INTO t(x, y) VALUES (?,?) works.
     #[test]
     pub fn test_database_tape_replay_pre_alter_inserts_into_post_alter_schema() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -3249,10 +3294,12 @@ mod tests {
     /// With the fix, only the columns present in the CDC record are referenced.
     #[test]
     pub fn test_database_tape_replay_pre_alter_updates_into_post_alter_schema() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -3339,10 +3386,12 @@ mod tests {
     /// Tests that both pre-ALTER (2-col) and post-ALTER (3-col) records work correctly.
     #[test]
     pub fn test_database_tape_replay_mixed_pre_and_post_alter_records() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -3441,10 +3490,12 @@ mod tests {
     /// Replay data changes — delete should work via PK regardless of column count mismatch.
     #[test]
     pub fn test_database_tape_replay_pre_alter_deletes_into_post_alter_schema() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -3533,10 +3584,12 @@ mod tests {
     /// Tests the rowid-preserving path: INSERT INTO t(col1, col2, rowid) VALUES (?,?,?).
     #[test]
     pub fn test_database_tape_replay_pre_alter_inserts_preserve_rowid() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -3628,10 +3681,12 @@ mod tests {
     /// the same column, and the pull replay must be idempotent.
     #[test]
     pub fn test_database_tape_replay_alter_table_add_column_idempotent() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -3725,12 +3780,15 @@ mod tests {
     /// changes. This tests bidirectional idempotency of ALTER TABLE ADD COLUMN.
     #[test]
     pub fn test_database_tape_replay_alter_table_add_column_both_sides() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
-        let temp_file3 = NamedTempFile::new().unwrap();
-        let db_path3 = temp_file3.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
+        let temp_file3 = TempDir::new().unwrap();
+        let db_path3 = temp_file3.path().join("test.db");
+        let db_path3 = db_path3.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -3841,8 +3899,9 @@ mod tests {
     /// would have the second delete remove the row the first upsert wrote.
     #[test]
     pub fn test_pk_swap_in_one_txn_replays_both_rows() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new().unwrap();
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db =
@@ -3947,10 +4006,12 @@ mod tests {
 
     #[test]
     pub fn test_database_tape_replay_update_of_table_with_virtual_column() {
-        let temp_file1 = NamedTempFile::new().unwrap();
-        let db_path1 = temp_file1.path().to_str().unwrap();
-        let temp_file2 = NamedTempFile::new().unwrap();
-        let db_path2 = temp_file2.path().to_str().unwrap();
+        let temp_file1 = TempDir::new().unwrap();
+        let db_path1 = temp_file1.path().join("test.db");
+        let db_path1 = db_path1.to_str().unwrap();
+        let temp_file2 = TempDir::new().unwrap();
+        let db_path2 = temp_file2.path().join("test.db");
+        let db_path2 = db_path2.to_str().unwrap();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let open = |path: &str| {
@@ -4385,8 +4446,9 @@ mod tests {
         operations: Vec<DatabaseTapeOperation>,
         query: &str,
     ) -> crate::Result<Vec<Vec<turso_core::Value>>> {
-        let temp_file = NamedTempFile::new()?;
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_file = TempDir::new()?;
+        let db_path = temp_file.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new()?);
         let db = turso_core::Database::open(
             io.clone(),

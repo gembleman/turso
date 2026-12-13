@@ -4196,7 +4196,7 @@ mod tests {
 
     use bytes::{Bytes, BytesMut};
     use prost::Message;
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, TempDir};
 
     use crate::{
         client_proto::{
@@ -4636,11 +4636,11 @@ mod tests {
 
     #[test]
     fn max_local_change_id_reads_cdc_high_water_mark() {
-        let temp_file = NamedTempFile::new().unwrap();
+        let temp_file = TempDir::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(
             io.clone(),
-            temp_file.path().to_str().unwrap(),
+            temp_file.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();
@@ -6060,7 +6060,7 @@ mod tests {
 
     #[test]
     fn file_backed_logical_replay_skips_self_origin_and_keeps_table_map() {
-        let db_temp = NamedTempFile::new().unwrap();
+        let db_temp = TempDir::new().unwrap();
         let txns_temp = NamedTempFile::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
 
@@ -6112,7 +6112,7 @@ mod tests {
 
         let db = turso_core::Database::open_file(
             io.clone(),
-            db_temp.path().to_str().unwrap(),
+            db_temp.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();
@@ -6366,11 +6366,11 @@ mod tests {
 
     #[test]
     fn count_local_changes_counts_only_changes_which_push_will_send() {
-        let db_temp = NamedTempFile::new().unwrap();
+        let db_temp = TempDir::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(
             io.clone(),
-            db_temp.path().to_str().unwrap(),
+            db_temp.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();
@@ -6454,11 +6454,11 @@ mod tests {
     /// statement itself, so the caller needs no retry.
     #[test]
     fn ensure_sync_table_works_on_a_connection_with_a_stale_schema() {
-        let db_temp = NamedTempFile::new().unwrap();
+        let db_temp = TempDir::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(
             io.clone(),
-            db_temp.path().to_str().unwrap(),
+            db_temp.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();
