@@ -9531,8 +9531,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         self.storage.on_checkpoint_end(Err(err.clone()))?;
                         return Err(err.into());
                     }
-                    let need_db_sync = connection.get_sync_mode() != SyncMode::Off
-                        && checkpoint_result.wal_checkpoint_backfilled > 0;
+                    let need_db_sync = checkpoint_result.wal_checkpoint_backfilled > 0;
                     if need_db_sync {
                         let c = match pager
                             .db_file
