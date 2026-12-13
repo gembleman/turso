@@ -1706,7 +1706,7 @@ impl DefaultDatabaseResolver for DefaultDatabases {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use tempfile::TempDir;
 
     fn new_config(db_path: &str) -> GeneratorConfig {
         GeneratorConfig {
@@ -1743,15 +1743,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_generate_database() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let config = new_config(db_path);
 
         generate_db(config).await;
 
-        let temp_file = NamedTempFile::new().unwrap();
-        let db_path = temp_file.path().to_str().unwrap();
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let db_path = db_path.to_str().unwrap();
 
         let mut config = new_config(db_path);
         config.no_rowid_alias = true;
