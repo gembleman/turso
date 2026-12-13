@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 
 /// Provides resolved paths for default databases
 pub trait DefaultDatabaseResolver: Send + Sync {
@@ -90,23 +90,27 @@ impl QueryResult {
     }
 }
 
+/// File name of the database inside a per-test temp directory. The database
+/// engine creates `-wal` / `-log` siblings next to it; the directory owns them all.
+pub(crate) const TEMP_DB_FILE: &str = "test.db";
+
 /// Handle returned from closing a database that preserves the file on disk.
-/// For temp file databases, the file is deleted when this handle is dropped.
+/// For temp file databases, the directory (db and sidecars) is deleted when this handle is dropped.
 /// For memory databases, the path is None.
 pub struct DatabaseFileHandle {
     /// Path to the database file on disk, if any
     pub(crate) path: Option<PathBuf>,
-    /// Keeps the temp file alive until this handle is dropped
-    _temp_file: Option<NamedTempFile>,
+    /// Keeps the temp dir alive until this handle is dropped
+    _temp_dir: Option<TempDir>,
 }
 
 impl DatabaseFileHandle {
     /// Create a handle for a temp file database
-    pub fn temp(temp_file: NamedTempFile) -> Self {
-        let path = Some(temp_file.path().to_path_buf());
+    pub fn temp(temp_dir: TempDir) -> Self {
+        let path = Some(temp_dir.path().join(TEMP_DB_FILE));
         Self {
             path,
-            _temp_file: Some(temp_file),
+            _temp_dir: Some(temp_dir),
         }
     }
 
@@ -114,7 +118,7 @@ impl DatabaseFileHandle {
     pub fn none() -> Self {
         Self {
             path: None,
-            _temp_file: None,
+            _temp_dir: None,
         }
     }
 }

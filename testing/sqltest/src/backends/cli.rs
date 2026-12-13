@@ -1,5 +1,5 @@
 use super::{
-    BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend,
+    BackendError, DatabaseFileHandle, DatabaseInstance, QueryResult, SqlBackend, TEMP_DB_FILE,
     check_process_crash, parse_list_output,
 };
 use crate::backends::DefaultDatabaseResolver;
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -118,9 +118,9 @@ impl SqlBackend for CliBackend {
         let (db_path, temp_file, buffer_setups) = match &config.location {
             DatabaseLocation::Memory => (":memory:".to_string(), None, true),
             DatabaseLocation::TempFile => {
-                let temp = NamedTempFile::new()
-                    .map_err(|e| BackendError::CreateDatabase(e.to_string()))?;
-                let path = temp.path().to_string_lossy().to_string();
+                let temp =
+                    TempDir::new().map_err(|e| BackendError::CreateDatabase(e.to_string()))?;
+                let path = temp.path().join(TEMP_DB_FILE).to_string_lossy().to_string();
                 (path, Some(temp), true)
             }
             DatabaseLocation::Path(path) => (path.to_string_lossy().to_string(), None, false),
@@ -145,7 +145,7 @@ impl SqlBackend for CliBackend {
             db_path,
             readonly: config.readonly,
             timeout: self.timeout,
-            _temp_file: temp_file,
+            _temp_dir: temp_file,
             buffer_setups,
             setup_buffer: Vec::new(),
             mvcc: self.mvcc,
@@ -161,8 +161,8 @@ struct CliDatabaseInstance {
     db_path: String,
     readonly: bool,
     timeout: Duration,
-    /// Keep temp file alive - it's deleted when this is dropped
-    _temp_file: Option<NamedTempFile>,
+    /// Keep the temp dir alive; dropping it removes the db and its -wal/-log siblings
+    _temp_dir: Option<TempDir>,
     /// Whether to buffer setups and send them with the test SQL in one subprocess.
     /// True for per-test databases (memory, temp); false for shared databases (file, default).
     buffer_setups: bool,
@@ -415,7 +415,7 @@ impl DatabaseInstance for CliDatabaseInstance {
     }
 
     async fn close(self: Box<Self>) -> Result<DatabaseFileHandle, BackendError> {
-        match self._temp_file {
+        match self._temp_dir {
             Some(tf) => Ok(DatabaseFileHandle::temp(tf)),
             None => Ok(DatabaseFileHandle::none()),
         }
