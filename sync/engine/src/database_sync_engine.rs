@@ -3874,7 +3874,7 @@ mod tests {
         sync::{Arc, Mutex},
         time::Duration,
     };
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, TempDir};
     use turso_core::{ConnectOpts, SessionRole};
     use turso_sqlite::SqliteDialect;
 
@@ -5045,8 +5045,13 @@ mod tests {
     /// connections that open later must still see its table.
     #[test]
     fn schema_publish_after_a_pull_commit_keeps_a_newer_schema() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let path = temp_file.path().to_str().unwrap().to_string();
+        let temp_file = TempDir::new().unwrap();
+        let path = temp_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(io, &path, Arc::new(SqliteDialect)).unwrap();
         let connect = || {
@@ -5068,8 +5073,13 @@ mod tests {
 
     #[test]
     fn initial_logical_mvcc_pull_page_bootstrap_uses_replace_base_apply() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let main_path = temp_file.path().to_str().unwrap().to_string();
+        let temp_file = TempDir::new().unwrap();
+        let main_path = temp_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let main_db =
             turso_core::Database::open_file(io.clone(), &main_path, Arc::new(SqliteDialect))
@@ -5160,7 +5170,7 @@ mod tests {
     }
 
     fn apply_logical_staging_without_local_replay(encrypted: bool) {
-        let db_temp = NamedTempFile::new().unwrap();
+        let db_temp = TempDir::new().unwrap();
         let meta_temp = NamedTempFile::new().unwrap();
         let changes_temp = NamedTempFile::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
@@ -5209,7 +5219,7 @@ mod tests {
 
         let db = turso_core::Database::open_file(
             io.clone(),
-            db_temp.path().to_str().unwrap(),
+            db_temp.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();
@@ -5264,9 +5274,13 @@ mod tests {
             sync_engine_io,
             db_file,
             main_tape,
-            main_db_path: db_temp.path().to_str().unwrap().to_string(),
-            main_db_wal_path: super::create_main_db_wal_path(db_temp.path().to_str().unwrap()),
-            revert_db_wal_path: super::create_revert_db_wal_path(db_temp.path().to_str().unwrap()),
+            main_db_path: db_temp.path().join("test.db").to_str().unwrap().to_string(),
+            main_db_wal_path: super::create_main_db_wal_path(
+                db_temp.path().join("test.db").to_str().unwrap(),
+            ),
+            revert_db_wal_path: super::create_revert_db_wal_path(
+                db_temp.path().join("test.db").to_str().unwrap(),
+            ),
             meta_path: meta_temp.path().to_str().unwrap().to_string(),
             changes_file: Arc::new(Mutex::new(None)),
             opts: default_test_opts(),
@@ -5371,7 +5385,7 @@ mod tests {
 
     #[test]
     fn apply_changes_from_remote_replays_pending_local_changes() {
-        let db_temp = NamedTempFile::new().unwrap();
+        let db_temp = TempDir::new().unwrap();
         let meta_temp = NamedTempFile::new().unwrap();
         let changes_temp = NamedTempFile::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
@@ -5416,7 +5430,7 @@ mod tests {
 
         let db = turso_core::Database::open_file(
             io.clone(),
-            db_temp.path().to_str().unwrap(),
+            db_temp.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();
@@ -5470,9 +5484,13 @@ mod tests {
             sync_engine_io,
             db_file,
             main_tape,
-            main_db_path: db_temp.path().to_str().unwrap().to_string(),
-            main_db_wal_path: super::create_main_db_wal_path(db_temp.path().to_str().unwrap()),
-            revert_db_wal_path: super::create_revert_db_wal_path(db_temp.path().to_str().unwrap()),
+            main_db_path: db_temp.path().join("test.db").to_str().unwrap().to_string(),
+            main_db_wal_path: super::create_main_db_wal_path(
+                db_temp.path().join("test.db").to_str().unwrap(),
+            ),
+            revert_db_wal_path: super::create_revert_db_wal_path(
+                db_temp.path().join("test.db").to_str().unwrap(),
+            ),
             meta_path: meta_temp.path().to_str().unwrap().to_string(),
             changes_file: Arc::new(Mutex::new(None)),
             opts: default_test_opts(),
@@ -5581,11 +5599,21 @@ mod tests {
 
     #[test]
     fn failed_replace_base_local_replay_does_not_advance_synced_revision() {
-        let main_file = NamedTempFile::new().unwrap();
-        let remote_file = NamedTempFile::new().unwrap();
+        let main_file = TempDir::new().unwrap();
+        let remote_file = TempDir::new().unwrap();
         let changes_file = NamedTempFile::new().unwrap();
-        let main_path = main_file.path().to_str().unwrap().to_string();
-        let remote_path = remote_file.path().to_str().unwrap().to_string();
+        let main_path = main_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let remote_path = remote_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
         let changes_path = changes_file.path().to_str().unwrap().to_string();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
@@ -5778,9 +5806,14 @@ mod tests {
     /// disk, so a broken one must come back as an error: the process must not
     /// abort, the synced revision must not move, and the local row must survive.
     fn assert_broken_changes_file_is_rejected(changes_bytes: Vec<u8>) {
-        let main_file = NamedTempFile::new().unwrap();
+        let main_file = TempDir::new().unwrap();
         let changes_file = NamedTempFile::new().unwrap();
-        let main_path = main_file.path().to_str().unwrap().to_string();
+        let main_path = main_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
         let changes_path = changes_file.path().to_str().unwrap().to_string();
         std::fs::write(&changes_path, changes_bytes).unwrap();
 
@@ -5932,10 +5965,20 @@ mod tests {
     /// replay the local changes on top, and stay MVCC across a reopen.
     #[test]
     fn deferred_first_contact_converts_wal_replica_to_mvcc_and_applies_base() {
-        let main_file = NamedTempFile::new().unwrap();
-        let remote_file = NamedTempFile::new().unwrap();
-        let main_path = main_file.path().to_str().unwrap().to_string();
-        let remote_path = remote_file.path().to_str().unwrap().to_string();
+        let main_file = TempDir::new().unwrap();
+        let remote_file = TempDir::new().unwrap();
+        let main_path = main_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let remote_path = remote_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let remote_db =
@@ -6116,10 +6159,20 @@ mod tests {
     /// natural checkpoint.
     #[test]
     fn fresh_mvcc_bootstrap_catches_up_with_one_logical_pull() {
-        let main_file = NamedTempFile::new().unwrap();
-        let remote_file = NamedTempFile::new().unwrap();
-        let main_path = main_file.path().to_str().unwrap().to_string();
-        let remote_path = remote_file.path().to_str().unwrap().to_string();
+        let main_file = TempDir::new().unwrap();
+        let remote_file = TempDir::new().unwrap();
+        let main_path = main_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let remote_path = remote_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let remote_db =
@@ -6420,8 +6473,13 @@ mod tests {
     /// cannot resume an MVCC logical stream from a legacy revision.
     #[test]
     fn forced_logical_pull_on_legacy_revision_replica_is_rejected() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let main_path = temp_file.path().to_str().unwrap().to_string();
+        let temp_file = TempDir::new().unwrap();
+        let main_path = temp_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let main_db =
             turso_core::Database::open_file(io.clone(), &main_path, Arc::new(SqliteDialect))
@@ -6484,8 +6542,13 @@ mod tests {
     /// MVCC conversion must refuse instead.
     #[test]
     fn first_contact_mvcc_conversion_rejects_local_data_without_cdc_history() {
-        let main_file = NamedTempFile::new().unwrap();
-        let main_path = main_file.path().to_str().unwrap().to_string();
+        let main_file = TempDir::new().unwrap();
+        let main_path = main_file
+            .path()
+            .join("test.db")
+            .to_str()
+            .unwrap()
+            .to_string();
 
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let foreign_db =
