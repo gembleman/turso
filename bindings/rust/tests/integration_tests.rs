@@ -826,8 +826,8 @@ async fn test_encryption() {
 #[tokio::test]
 /// This results in a panic if the query isn't correctly reset
 async fn test_query_without_reset_does_not_panic() {
-    let tempfile = tempfile::NamedTempFile::new().unwrap();
-    let db = Builder::new_local(tempfile.path().to_str().unwrap())
+    let tempfile = tempfile::TempDir::new().unwrap();
+    let db = Builder::new_local(tempfile.path().join("test.db").to_str().unwrap())
         .build()
         .await
         .unwrap();
