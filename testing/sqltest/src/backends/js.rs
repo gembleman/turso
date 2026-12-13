@@ -150,6 +150,7 @@ impl JsDatabaseInstance {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
 
         // Spawn the process
         let mut child = cmd
