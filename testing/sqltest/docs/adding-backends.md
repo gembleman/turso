@@ -95,7 +95,7 @@ use async_trait::async_trait;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
@@ -137,9 +137,9 @@ impl SqlBackend for PythonBackend {
         let (db_path, temp_file) = match &config.location {
             DatabaseLocation::Memory => (":memory:".to_string(), None),
             DatabaseLocation::TempFile => {
-                let temp = NamedTempFile::new()
+                let temp = TempDir::new()
                     .map_err(|e| BackendError::CreateDatabase(e.to_string()))?;
-                let path = temp.path().to_string_lossy().to_string();
+                let path = temp.path().join("test.db").to_string_lossy().to_string();
                 (path, Some(temp))
             }
             DatabaseLocation::Path(path) => (path.to_string_lossy().to_string(), None),
@@ -164,7 +164,7 @@ impl SqlBackend for PythonBackend {
         Ok(Box::new(PythonDatabaseInstance {
             child,
             timeout: self.timeout,
-            _temp_file: temp_file,
+            _temp_dir: temp_file,
         }))
     }
 }
@@ -172,7 +172,7 @@ impl SqlBackend for PythonBackend {
 pub struct PythonDatabaseInstance {
     child: Child,
     timeout: Duration,
-    _temp_file: Option<NamedTempFile>,
+    _temp_dir: Option<TempDir>,
 }
 
 #[async_trait]
