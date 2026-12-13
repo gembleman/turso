@@ -9,7 +9,7 @@ use sqltest::parser::ast::{Backend, Capability, DatabaseConfig};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 use turso_pg::{Connection, StatementResultKind, TextType};
 
 /// Backend that runs tests on turso_pg in this process, with no pgwire code.
@@ -92,7 +92,7 @@ impl SqlBackend for TursopgEmbeddedBackend {
         Ok(Box::new(TursopgEmbeddedInstance {
             session: Some(session),
             timeout: self.timeout,
-            _temp_file: temp_file,
+            _temp_dir: temp_file,
         }))
     }
 }
@@ -107,8 +107,8 @@ pub struct TursopgEmbeddedInstance {
     /// a query timed out
     session: Option<Session>,
     timeout: Duration,
-    /// Keep temp file alive - it's deleted when this is dropped
-    _temp_file: Option<NamedTempFile>,
+    /// Keep the temp dir alive; dropping it removes the db and its sidecars
+    _temp_dir: Option<TempDir>,
 }
 
 #[async_trait]
@@ -134,7 +134,7 @@ impl DatabaseInstance for TursopgEmbeddedInstance {
                 .close()
                 .map_err(|e| BackendError::Close(e.to_string()))?;
         }
-        match self._temp_file {
+        match self._temp_dir {
             Some(tf) => Ok(DatabaseFileHandle::temp(tf)),
             None => Ok(DatabaseFileHandle::none()),
         }
