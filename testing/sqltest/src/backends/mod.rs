@@ -92,7 +92,7 @@ impl QueryResult {
 
 /// File name of the database inside a per-test temp directory. The database
 /// engine creates `-wal` / `-log` siblings next to it; the directory owns them all.
-pub(crate) const TEMP_DB_FILE: &str = "test.db";
+pub const TEMP_DB_FILE: &str = "test.db";
 
 /// Handle returned from closing a database that preserves the file on disk.
 /// For temp file databases, the directory (db and sidecars) is deleted when this handle is dropped.
