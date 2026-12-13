@@ -151,7 +151,7 @@
 //! 1. write committed MVCC versions into pager (WAL);
 //! 2. commit pager transaction (data + metadata row in same WAL txn);
 //! 3. checkpoint WAL pages into DB file;
-//! 4. fsync DB file (unless `SyncMode::Off`);
+//! 4. fsync DB file;
 //! 5. truncate logical log to 0 (regenerates salt in memory; header written with next frame);
 //! 6. truncate WAL last.
 //!
