@@ -200,11 +200,23 @@ pub(super) struct SeekEmitter<'a, 'plan> {
     loop_end: BranchOffset,
     seek_index: Option<&'a Arc<Index>>,
     is_index: bool,
-    /// The cursor of the IN values, when the key has an IN column. Then
-    /// `loop_end` is the label that reads the next IN value.
-    in_values_cursor_id: Option<CursorID>,
+    /// The loops over the IN values, one for each IN column of the key, when
+    /// the key has IN columns. Then `loop_end` is the label that reads the next
+    /// value of the last IN column.
+    in_values: SmallVec<[InValuesLevel; 2]>,
     /// How a seek that misses skips the IN values that cannot match.
     in_values_skip: Option<InValuesSkip>,
+}
+
+/// The loop over the values of one IN column of a seek key.
+pub(super) struct InValuesLevel {
+    /// The position of the IN column in the key.
+    pub key_pos: usize,
+    /// The cursor of the IN values, positioned on the current value.
+    pub cursor_id: CursorID,
+    /// The label that reads the next value of this column. A NULL value goes
+    /// there, because it matches nothing.
+    pub next_value: BranchOffset,
 }
 
 /// The loop of the IN values of a seek key, when the IN column is the last
@@ -214,7 +226,9 @@ pub(super) struct SeekEmitter<'a, 'plan> {
 /// match, because its rows would come before that row. So the loop goes on
 /// from the first value at or after the value in that row. When that row has
 /// other values in the key columns before the IN column, no value that is
-/// left can match.
+/// left can match. The key can have other IN columns before this one. Then
+/// this is the loop of the last IN column, and `values_end` is the label of
+/// the loop before it.
 pub(super) struct InValuesSkip {
     /// The cursor of the IN values.
     pub cursor_id: CursorID,
@@ -248,7 +262,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             loop_end,
             seek_index,
             is_index: seek_index.is_some(),
-            in_values_cursor_id: None,
+            in_values: SmallVec::new(),
             in_values_skip: None,
         }
     }
@@ -258,10 +272,10 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         self
     }
 
-    /// Read the IN column of the key from `cursor_id`, which is positioned on
-    /// the current IN value.
-    pub(super) fn with_in_values(mut self, cursor_id: CursorID) -> Self {
-        self.in_values_cursor_id = Some(cursor_id);
+    /// Read each IN column of the key from the cursor of its loop, which is
+    /// positioned on the current IN value.
+    pub(super) fn with_in_values(mut self, levels: SmallVec<[InValuesLevel; 2]>) -> Self {
+        self.in_values = levels;
         self
     }
 
@@ -321,17 +335,19 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 .get(i)
                 .and_then(|component| component.in_values.as_ref())
             {
-                let cursor_id = self
-                    .in_values_cursor_id
-                    .expect("a seek key with an IN column needs the cursor of the IN values");
+                let level = self
+                    .in_values
+                    .iter()
+                    .find(|level| level.key_pos == i)
+                    .expect("an IN column of a seek key needs the loop of its IN values");
                 emit_in_seek_key(
                     self.program,
                     self.tables,
                     &self.t_ctx.resolver,
                     self.seek_index,
                     source,
-                    cursor_id,
-                    self.loop_end,
+                    level.cursor_id,
+                    level.next_value,
                     reg,
                     i,
                 )?;

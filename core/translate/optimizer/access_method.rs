@@ -38,8 +38,8 @@ use crate::{
 
 use super::{
     constraints::{
-        fill_usable_constraints_for_lhs_mask, usable_constraints_for_join_order,
-        usable_constraints_for_lhs_mask, TableConstraints,
+        drop_lone_leading_in_key, fill_usable_constraints_for_lhs_mask,
+        usable_constraints_for_join_order, usable_constraints_for_lhs_mask, TableConstraints,
     },
     cost::{
         estimate_btree_depth, estimate_cost_for_scan_or_seek, estimate_ephemeral_index_build_cost,
@@ -369,7 +369,8 @@ impl AccessMethodSearch<'_, '_> {
         // keep the best candidate.
         //
         // The search also tries each index with its key cut before the first
-        // IN column, as SQLite tries an index with each key length. The cost
+        // or the second IN column, as SQLite tries an index with each key
+        // length. The cost
         // of each candidate counts the IN terms that it leaves as filters.
         // When the rows of the key before the IN column are few, one seek and
         // a filter cost less than a seek for each IN value. The cut key can
@@ -378,7 +379,7 @@ impl AccessMethodSearch<'_, '_> {
         let candidates = rhs_constraints.candidates.iter().flat_map(|candidate| {
             // `None` is the full key. `Some(n)` cuts the key before its IN
             // column number `n`, counted from 0.
-            [None, Some(0)].map(move |cut| (candidate, cut))
+            [None, Some(0), Some(1)].map(move |cut| (candidate, cut))
         });
         let mut full_key_is_ordered = false;
         for (candidate, cut) in candidates {
@@ -417,6 +418,15 @@ impl AccessMethodSearch<'_, '_> {
                     continue;
                 };
                 usable_constraint_refs.truncate(cut_pos);
+                // A key cut after its first IN column, with that IN column at
+                // the start, is the search of [AccessMethodParams::InSeek].
+                drop_lone_leading_in_key(
+                    &rhs_constraints.constraints,
+                    &candidate.refs,
+                    lhs_mask,
+                    rhs_table_idx,
+                    &mut usable_constraint_refs,
+                );
             }
             // The unmatched-row pass reads expressions from the table cursor after
             // a full index scan ends. An expression-index cursor cannot supply

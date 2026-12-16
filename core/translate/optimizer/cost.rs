@@ -432,10 +432,9 @@ pub(crate) fn estimate_rows_per_seek(
 
     let selectivity_multiplier: f64 = usable_constraint_refs
         .iter()
-        .enumerate()
-        .map(|(key_pos, cref)| {
+        .map(|cref| {
             if let Some(ref eq) = cref.eq {
-                return key_selectivity(&constraints[eq.constraint_pos], eq, key_pos);
+                return key_selectivity(&constraints[eq.constraint_pos], eq);
             }
             let mut selectivity = 1.0;
             if let Some(lower_bound) = cref.lower_bound {
@@ -589,23 +588,21 @@ fn join_probe_constant_selectivity(
         .product()
 }
 
-/// The selectivity of the key column `eq` at position `key_pos` of the key.
+/// The selectivity of the key column `eq` of the key.
 ///
 /// The selectivity of an IN term supposes that each IN value matches one
-/// row. After other key columns, an IN reads the rows of one key for each IN
-/// value, as `=` reads the rows of one key, so it counts the selectivity of
-/// `=` for each value. As the first key column, an IN keeps the estimate of
-/// the IN search of an index on that column, which reads one row for each
-/// value. Thus the plans that compare this search with other plans, for
-/// example with a multi-index OR, do not change.
-fn key_selectivity(constraint: &Constraint, eq: &EqConstraintRef, key_pos: usize) -> f64 {
+/// row. In a key, an IN reads the rows of one key for each IN value, as `=`
+/// reads the rows of one key, so it counts the selectivity of `=` for each
+/// value. The key columns multiply: a key with two IN columns reads the rows
+/// of one key for each combination of their values.
+fn key_selectivity(constraint: &Constraint, eq: &EqConstraintRef) -> f64 {
     match (constraint.operator, eq.in_values) {
         (
             ConstraintOperator::In {
                 value_selectivity, ..
             },
             Some(in_values),
-        ) if key_pos > 0 => (value_selectivity * in_values.max(1.0)).min(1.0),
+        ) => (value_selectivity * in_values.max(1.0)).min(1.0),
         _ => constraint.selectivity,
     }
 }

@@ -80,31 +80,54 @@ pub(super) fn emit_in_seek_start(
     })
 }
 
-/// Emit the start of the loop over the IN values of a seek key whose IN column
-/// is at `key_pos`. The loop ends at `loop_end` when there are no more values.
-/// The seek that follows reads the current value from the returned cursor.
-pub(super) fn emit_in_values_loop_start(
+/// Emit the start of the loops over the IN values of a seek key, one loop for
+/// each IN column of the key. The loop of the first IN column is the outer
+/// loop. The loop of the outer column ends at `loop_end` when there are no more
+/// values, and the loop of each other column ends at the label that reads the
+/// next value of the column before it. The seek that follows reads the current
+/// value of each column from the cursor of its loop.
+///
+/// The cursors of the values are opened before the first loop starts, so a
+/// list that depends on the outer tables is not built again for each value of
+/// an outer IN column. The result has one entry for each IN column, in the
+/// order of the key.
+pub(super) fn emit_in_values_loops_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
     index: Option<&Arc<Index>>,
-    source: &InSeekSource,
-    key_pos: usize,
+    seek_def: &SeekDef,
     loop_end: BranchOffset,
-) -> Result<InSeekMetadata> {
-    let source_cursor_id =
-        open_in_seek_source_cursor(program, table_references, resolver, index, source, key_pos)?;
-    program.emit_insn(Insn::Rewind {
-        cursor_id: source_cursor_id,
-        pc_if_empty: loop_end,
-    });
-    let outer_loop_start = program.allocate_label();
-    program.preassign_label_to_next_insn(outer_loop_start);
-    Ok(InSeekMetadata {
-        ephemeral_cursor_id: source_cursor_id,
-        outer_loop_start,
-        next_val_label: program.allocate_label(),
-    })
+) -> Result<SmallVec<[InSeekMetadata; 1]>> {
+    let mut cursors = SmallVec::<[CursorID; 2]>::new();
+    for (key_pos, source) in seek_def.in_key_components() {
+        cursors.push(open_in_seek_source_cursor(
+            program,
+            table_references,
+            resolver,
+            index,
+            source,
+            key_pos,
+        )?);
+    }
+    let mut loops = SmallVec::<[InSeekMetadata; 1]>::new();
+    let mut loop_exit = loop_end;
+    for source_cursor_id in cursors {
+        program.emit_insn(Insn::Rewind {
+            cursor_id: source_cursor_id,
+            pc_if_empty: loop_exit,
+        });
+        let outer_loop_start = program.allocate_label();
+        program.preassign_label_to_next_insn(outer_loop_start);
+        let next_val_label = program.allocate_label();
+        loops.push(InSeekMetadata {
+            ephemeral_cursor_id: source_cursor_id,
+            outer_loop_start,
+            next_val_label,
+        });
+        loop_exit = next_val_label;
+    }
+    Ok(loops)
 }
 
 /// Read the current `IN` value into `seek_reg` as the seek key column at

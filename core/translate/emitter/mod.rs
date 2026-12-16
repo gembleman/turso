@@ -1160,12 +1160,15 @@ pub struct TranslateCtx<'a> {
     /// Boxed because only queries with window functions have this metadata,
     /// and each `TranslateCtx` that a statement makes would hold its 392 bytes.
     pub meta_window: Option<Box<WindowMetadata<'a>>>,
-    /// Metadata stored during `open_loop` for `Search::InSeek`, consumed by `close_loop`.
-    pub(super) meta_in_seeks: SmallVec<[Option<InSeekMetadata>; 1]>,
+    /// Metadata stored during `open_loop` for the loops over IN values, consumed by
+    /// `close_loop`. `Search::InSeek` has one entry. A seek key has one entry for
+    /// each IN column, the outer loop first. A table with no such loop has none.
+    pub(super) meta_in_seeks: SmallVec<[SmallVec<[InSeekMetadata; 1]>; 1]>,
     pub unsafe_testing: bool,
 }
 
-/// Metadata for the two-level loop emitted by `Search::InSeek`.
+/// Metadata for a loop over IN values: the two-level loop emitted by
+/// `Search::InSeek`, or the loop of one IN column of a seek key.
 #[derive(Debug)]
 pub struct InSeekMetadata {
     pub ephemeral_cursor_id: CursorID,
@@ -1202,7 +1205,7 @@ impl<'a> TranslateCtx<'a> {
             agg_leaf_columns: Vec::new(),
             cdc_cursor_id: None,
             meta_window: None,
-            meta_in_seeks: (0..table_count).map(|_| None).collect(),
+            meta_in_seeks: (0..table_count).map(|_| SmallVec::new()).collect(),
             unsafe_testing,
         }
     }
