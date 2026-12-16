@@ -266,6 +266,10 @@ impl Constraint {
             && matches!(
                 where_clause[self.where_clause_pos.0].expr,
                 ast::Expr::InList { .. }
+                    | ast::Expr::SubqueryResult {
+                        query_type: ast::SubqueryType::In { .. },
+                        ..
+                    }
             )
     }
 
@@ -1546,26 +1550,38 @@ impl RangeConstraintRef {
         }) = self.eq
         {
             let constraint = &constraints[constraint_pos];
-            let ast::Expr::InList { lhs, rhs, not: _ } =
-                &where_clause[constraint.where_clause_pos.0].expr
-            else {
-                unreachable!("an IN seek key must come from an IN list");
-            };
             // The values get the affinity that the IN compares with, as in
             // [crate::translate::plan::Search::InSeek].
             let affinity = do_comparison_affinity(
                 constraint.comparison_affinity.unwrap_or(Affinity::Blob),
                 Affinity::None,
             );
+            let (lhs, source) = match &where_clause[constraint.where_clause_pos.0].expr {
+                ast::Expr::InList { lhs, rhs, not: _ } => (
+                    lhs.as_ref().clone(),
+                    InSeekSource::LiteralList {
+                        values: rhs.iter().map(|value| *value.clone()).collect(),
+                        affinity,
+                    },
+                ),
+                ast::Expr::SubqueryResult {
+                    lhs: Some(lhs),
+                    query_type: ast::SubqueryType::In { cursor_id, .. },
+                    ..
+                } => (
+                    lhs.as_ref().clone(),
+                    InSeekSource::Subquery {
+                        cursor_id: *cursor_id,
+                    },
+                ),
+                _ => unreachable!("an IN seek key must come from an IN list or an IN subquery"),
+            };
             return SeekRangeConstraint {
-                in_values: Some(InSeekSource::LiteralList {
-                    values: rhs.iter().map(|value| *value.clone()).collect(),
-                    affinity,
-                }),
+                in_values: Some(source),
                 ..SeekRangeConstraint::new_eq(
                     self.sort_order,
                     self.nulls_order,
-                    (ast::Operator::Equals, lhs.as_ref().clone(), affinity),
+                    (ast::Operator::Equals, lhs, affinity),
                 )
             };
         }
