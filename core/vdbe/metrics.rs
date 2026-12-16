@@ -478,7 +478,7 @@ impl fmt::Display for StatementMetrics {
         writeln!(
             f,
             "    Grace split:       {}",
-            self.hash_join.grace_partitions_split
+            hash_join.grace_partitions_split
         )?;
         writeln!(
             f,
