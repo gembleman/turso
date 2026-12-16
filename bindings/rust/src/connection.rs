@@ -553,6 +553,15 @@ impl Connection {
         Ok(())
     }
 
+    /// Logs a `warn!` (target `turso_core::slow_query`: elapsed_ms, sql, param_count; never
+    /// parameter values) for each statement on this connection that runs at least this long,
+    /// from its first step to completion or reset. `Duration::ZERO` disables it, the default.
+    pub fn set_slow_query_threshold(&self, duration: std::time::Duration) -> Result<()> {
+        let conn = self.get_inner_connection()?;
+        conn.set_slow_query_threshold(duration);
+        Ok(())
+    }
+
     /// Registers a callback invoked approximately every `ops` virtual machine
     /// instructions while a statement runs on this connection, like
     /// [`sqlite3_progress_handler`](https://www.sqlite.org/c3ref/progress_handler.html).

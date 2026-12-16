@@ -1362,6 +1362,10 @@ impl TursoConnection {
         self.connection.set_query_timeout(duration);
     }
     /// Get the current per-statement query timeout (`Duration::ZERO` when disabled).
+    pub fn set_slow_query_threshold(&self, duration: Duration) {
+        self.connection.set_slow_query_threshold(duration);
+    }
+
     pub fn get_query_timeout(&self) -> Duration {
         Duration::from_millis(self.connection.get_query_timeout_ms())
     }
