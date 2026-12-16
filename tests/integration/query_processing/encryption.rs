@@ -405,6 +405,9 @@ fn synchronous_connect_keeps_statistics_read_failures_best_effort() -> anyhow::R
     owner.execute("CREATE INDEX data_value ON data(value)")?;
     owner.execute("INSERT INTO data VALUES (1), (2), (3)")?;
     owner.execute("ANALYZE")?;
+    // A connect reuses stats that are still fresh; the DDL makes them stale so
+    // the connect below has to read sqlite_stat1.
+    owner.execute("CREATE TABLE schema_change(value)")?;
     let roots: Vec<(i64,)> =
         owner.exec_rows("SELECT rootpage FROM sqlite_schema WHERE name = 'sqlite_stat1'");
     owner.checkpoint(turso_core::CheckpointMode::Truncate {
