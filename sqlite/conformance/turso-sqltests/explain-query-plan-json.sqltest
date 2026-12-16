@@ -111,14 +111,15 @@ setup in_key_probe {
 
 # The probe of t seeks once for each IN value. Without stats, the seek on the
 # two columns of t_ab reads 9 rows (SQLite's default for a two-column prefix),
-# so the 3 values read 27 rows for each row of o.
+# 27 for the 3 values, but it is limited to the 10 rows of the seek on a alone,
+# as SQLite does in whereLoopAdjustCost.
 @setup in_key_probe
 test an-in-key-in-a-join-probe-reads-one-key-for-each-value {
     EXPLAIN QUERY PLAN FORMAT=JSON
     SELECT t.c FROM o CROSS JOIN t ON t.a = o.x WHERE t.b IN (1, 2, 3);
 }
 expect {
-    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT t.c FROM o CROSS JOIN t ON t.a = o.x WHERE t.b IN (1, 2, 3);","result_columns":["c"],"nodes":[{"id":1,"parent":null,"detail":"SCAN o","op":{"type":"scan","table":"o","source":"table","estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":23000,"total_cost":23000}}},{"id":2,"parent":null,"detail":"SEARCH t USING INDEX t_ab (a=? AND b=?)","op":{"type":"search","table":"t","join":"cross","search_kind":"seek","index":{"name":"t_ab","covering":false,"ephemeral":false},"constraints":["a=?","b=?"],"estimate":{"input_rows":1000000,"rows_per_input":27,"output_rows":27000000,"access_cost":3677713.5951242857,"total_cost":3700713.5951242857}}}]}
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT t.c FROM o CROSS JOIN t ON t.a = o.x WHERE t.b IN (1, 2, 3);","result_columns":["c"],"nodes":[{"id":1,"parent":null,"detail":"SCAN o","op":{"type":"scan","table":"o","source":"table","estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":23000,"total_cost":23000}}},{"id":2,"parent":null,"detail":"SEARCH t USING INDEX t_ab (a=? AND b=?)","op":{"type":"search","table":"t","join":"cross","search_kind":"seek","index":{"name":"t_ab","covering":false,"ephemeral":false},"constraints":["a=?","b=?"],"estimate":{"input_rows":1000000,"rows_per_input":10,"output_rows":10000000,"access_cost":2700002.1,"total_cost":2723002.1}}}]}
 }
 
 # The candidate search ranks a scan with the cost of its IN filter. The cost
