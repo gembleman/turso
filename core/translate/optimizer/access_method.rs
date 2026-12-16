@@ -749,7 +749,6 @@ impl AccessMethodSearch<'_, '_> {
     ///
     /// A branch of a multi-index scan passes its own constraints, its own terms and
     /// one input row.
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn choose_best_in_seek_candidate(
         &self,
         rhs_constraints: &TableConstraints,
