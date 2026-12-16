@@ -18744,7 +18744,7 @@ pub fn op_hash_distinct_count(
         return Ok(InsnFunctionStepResult::Step);
     };
 
-    match hash_table.count_saved_distinct_values(Some(&mut state.metrics.hash_join))? {
+    match hash_table.count_saved_distinct_values(Some(state.metrics.hash_join_mut()?))? {
         IOResult::Done(count) => {
             if count != 0 {
                 if matches!(state.registers[*acc_reg], Register::Value(Value::Null)) {

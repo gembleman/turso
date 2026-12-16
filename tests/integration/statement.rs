@@ -835,7 +835,12 @@ fn test_outer_hash_join_with_oversized_partitions_matches_unspilled() {
             .map(|row| format!("{row:?}"))
             .collect();
         rows.sort();
-        (rows, stmt.metrics().hash_join)
+        (
+            rows,
+            stmt.metrics()
+                .hash_join
+                .expect("the statement ran a hash join"),
+        )
     };
 
     let (expected, unspilled) = run(usize::MAX);
