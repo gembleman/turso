@@ -267,7 +267,17 @@ impl Constraint {
             && self.table_col_pos.is_some()
             && self.lhs_mask.is_empty()
             && !self.constraining_expr_is_volatile
-            && in_list_operands(&where_clause[self.where_clause_pos.0].expr).is_some()
+            && {
+                let expr = &where_clause[self.where_clause_pos.0].expr;
+                in_list_operands(expr).is_some()
+                    || matches!(
+                        expr,
+                        ast::Expr::SubqueryResult {
+                            query_type: ast::SubqueryType::In { .. },
+                            ..
+                        }
+                    )
+            }
     }
 
     /// Whether this constraint can drive an index seek on its target column.
@@ -1584,26 +1594,43 @@ impl RangeConstraintRef {
         }) = self.eq
         {
             let constraint = &constraints[constraint_pos];
-            let Some((lhs, rhs)) =
-                in_list_operands(&where_clause[constraint.where_clause_pos.0].expr)
-            else {
-                unreachable!("an IN seek key must come from an IN list");
-            };
             // The values get the affinity that the IN compares with, as in
             // [crate::translate::plan::Search::InSeek].
             let affinity = do_comparison_affinity(
                 constraint.comparison_affinity.unwrap_or(Affinity::Blob),
                 Affinity::None,
             );
+            let expr = &where_clause[constraint.where_clause_pos.0].expr;
+            let (lhs, source) = if let ast::Expr::SubqueryResult {
+                lhs: Some(lhs),
+                query_type: ast::SubqueryType::In { cursor_id, .. },
+                ..
+            } = expr
+            {
+                (
+                    lhs.as_ref().clone(),
+                    InSeekSource::Subquery {
+                        cursor_id: *cursor_id,
+                    },
+                )
+            } else {
+                let Some((lhs, rhs)) = in_list_operands(expr) else {
+                    unreachable!("an IN seek key must come from an IN list or an IN subquery");
+                };
+                (
+                    lhs.clone(),
+                    InSeekSource::LiteralList {
+                        values: rhs.into_iter().cloned().collect(),
+                        affinity,
+                    },
+                )
+            };
             return SeekRangeConstraint {
-                in_values: Some(InSeekSource::LiteralList {
-                    values: rhs.into_iter().cloned().collect(),
-                    affinity,
-                }),
+                in_values: Some(source),
                 ..SeekRangeConstraint::new_eq(
                     self.sort_order,
                     self.nulls_order,
-                    (ast::Operator::Equals, lhs.clone(), affinity),
+                    (ast::Operator::Equals, lhs, affinity),
                 )
             };
         }
