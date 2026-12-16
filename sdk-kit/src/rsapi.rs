@@ -1321,7 +1321,9 @@ impl TursoConnection {
             sync_busy,
             shared: Arc::new(ConnectionShared {
                 concurrent_guard: ConcurrentGuard::new(),
-                cached_statements: Mutex::new(StatementCache::new(DEFAULT_STATEMENT_CACHE_CAPACITY)),
+                cached_statements: Mutex::new(StatementCache::new(
+                    DEFAULT_STATEMENT_CACHE_CAPACITY,
+                )),
                 stmts: Mutex::new(HashMap::new()),
                 next_stmt_id: AtomicUsize::new(0),
             }),
@@ -1522,6 +1524,7 @@ impl TursoConnection {
     /// The least recently used statements are evicted first. Zero disables caching.
     pub fn set_statement_cache_capacity(&self, capacity: usize) {
         let evicted = self
+            .shared
             .cached_statements
             .lock()
             .unwrap()
@@ -2606,14 +2609,15 @@ mod tests {
             assert_eq!(stmt.row_value(0).unwrap(), Value::from_i64(n as i64));
         };
         let cached = |conn: &Arc<super::TursoConnection>, n: usize| {
-            conn.cached_statements
+            conn.shared
+                .cached_statements
                 .lock()
                 .unwrap()
                 .entries
                 .contains_key(&format!("SELECT {n}"))
         };
         let len = |conn: &Arc<super::TursoConnection>| {
-            conn.cached_statements.lock().unwrap().entries.len()
+            conn.shared.cached_statements.lock().unwrap().entries.len()
         };
 
         let capacity = super::DEFAULT_STATEMENT_CACHE_CAPACITY;
@@ -2677,13 +2681,17 @@ mod tests {
         conn.prepare_cached("SELECT 100").unwrap();
         conn.prepare_cached("SELECT 101").unwrap();
         assert!(!conn
+            .shared
             .cached_statements
             .lock()
             .unwrap()
             .entries
             .contains_key(sql));
         conn.set_statement_cache_capacity(0);
-        assert_eq!(conn.cached_statements.lock().unwrap().entries.len(), 0);
+        assert_eq!(
+            conn.shared.cached_statements.lock().unwrap().entries.len(),
+            0
+        );
 
         for expected in [2, 3] {
             assert_eq!(live.step(None).unwrap(), TursoStatusCode::Row);
@@ -2699,6 +2707,7 @@ mod tests {
             assert_eq!(again.row_value(0).unwrap(), Value::from_i64(1));
         }
         assert!(conn
+            .shared
             .cached_statements
             .lock()
             .unwrap()
