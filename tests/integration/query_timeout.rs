@@ -234,3 +234,72 @@ fn connection_interrupt_inside_trigger_returns_interrupt(
     conn.set_progress_handler(0, None);
     Ok(())
 }
+
+#[derive(Clone, Default)]
+struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs the test query to completion with `threshold` set and returns what the slow-query target logged.
+fn slow_query_log(conn: &std::sync::Arc<turso_core::Connection>, threshold: Duration) -> String {
+    conn.set_slow_query_threshold(threshold);
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let capture = capture.clone();
+            move || capture.clone()
+        })
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        // Slow enough to cross a 1 ms threshold, not a 1 h one.
+        let mut stmt = conn
+            .prepare("SELECT count(*) FROM t a, t b WHERE a.x + b.x > ?1")
+            .unwrap();
+        stmt.bind_at(
+            1.try_into().unwrap(),
+            turso_core::Value::from_i64(987_654_321),
+        )
+        .unwrap();
+        run_until_terminal(&mut stmt).unwrap();
+    });
+    let bytes = capture.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[turso_macros::test]
+fn slow_query_logs_only_at_or_above_threshold(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x INTEGER);")?;
+    conn.execute("INSERT INTO t VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10);")?;
+    // Make the cross join slow enough to measure.
+    for _ in 0..8 {
+        conn.execute("INSERT INTO t SELECT x FROM t;")?;
+    }
+
+    let logged = slow_query_log(&conn, Duration::from_millis(1));
+    assert!(logged.contains("slow query"), "no slow log: {logged:?}");
+    assert!(logged.contains("elapsed_ms="), "{logged:?}");
+    assert!(logged.contains("sql=SELECT count(*)"), "{logged:?}");
+    assert!(logged.contains("param_count=1"), "{logged:?}");
+    assert!(
+        !logged.contains("987654321"),
+        "param value leaked: {logged:?}"
+    );
+
+    let logged = slow_query_log(&conn, Duration::from_secs(3600));
+    assert!(logged.is_empty(), "below threshold logged: {logged:?}");
+
+    let logged = slow_query_log(&conn, Duration::ZERO);
+    assert!(logged.is_empty(), "disabled threshold logged: {logged:?}");
+    Ok(())
+}

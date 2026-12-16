@@ -251,6 +251,9 @@ pub struct Statement {
     /// - `Some(Some(duration))`: override with a query-specific timeout
     /// - `Some(None)`: disable timeout for this execution
     query_timeout_override: Option<Option<Duration>>,
+    /// Start of the current execution when the connection has a slow-query threshold.
+    /// Independent of the query timeout, so it runs when no timeout is set.
+    slow_query_started: Option<crate::MonotonicInstant>,
     /// True once [Self::step] has returned a [Row].
     has_returned_row: bool,
     /// Byte offset in the original SQL string where this statement ends.
@@ -367,6 +370,7 @@ impl Statement {
             busy: false,
             busy_handler_state: None,
             query_timeout_override: None,
+            slow_query_started: None,
             has_returned_row: false,
             tail_offset,
             stepped: false,
@@ -558,6 +562,41 @@ impl Statement {
             .map(|io| crate::types::IOCompletions(io.0.clone()))
     }
 
+    fn arm_slow_query_if_needed(&mut self) {
+        if self.slow_query_started.is_some()
+            || !matches!(self.state.execution_state, ProgramExecutionState::Init)
+            || self.connection.get_slow_query_threshold_ms() == 0
+        {
+            return;
+        }
+        self.slow_query_started = Some(self.pager.io.current_time_monotonic());
+    }
+
+    /// Logs the finished execution when it ran at least the connection's threshold.
+    /// Runs at Done and at reset, so a query abandoned mid-iteration or failed still logs.
+    fn report_slow_query(&mut self) {
+        let Some(started) = self.slow_query_started.take() else {
+            return;
+        };
+        let elapsed = self
+            .pager
+            .io
+            .current_time_monotonic()
+            .duration_since(started);
+        let threshold = self.connection.get_slow_query_threshold_ms();
+        if threshold == 0 || elapsed.as_millis() < u128::from(threshold) {
+            return;
+        }
+        // Parameter values are user input, so only their count is logged.
+        tracing::warn!(
+            target: "turso_core::slow_query",
+            elapsed_ms = elapsed.as_millis() as u64,
+            sql = self.get_sql(),
+            param_count = self.parameters_count(),
+            "slow query"
+        );
+    }
+
     fn arm_query_timeout_if_needed(&mut self) {
         if !matches!(self.state.execution_state, ProgramExecutionState::Init)
             || self.state.query_deadline.is_some()
@@ -735,6 +774,7 @@ impl Statement {
         }
 
         self.arm_query_timeout_if_needed();
+        self.arm_slow_query_if_needed();
 
         // If we're waiting for a busy handler timeout, check if we can proceed
         if let Some(busy_state) = self.busy_handler_state.as_ref() {
@@ -822,6 +862,7 @@ impl Statement {
             self.busy_handler_state = None; // Reset busy state on completion
             self.state.query_deadline = None;
             self.state.query_timeout_armed = None;
+            self.report_slow_query();
 
             // After ANALYZE completes, refresh in-memory stats so planners can use them.
             if self.program.refreshes_analyze_stats {
@@ -1778,6 +1819,7 @@ impl Statement {
         }
 
         let mut reset_error: Option<LimboError> = None;
+        self.report_slow_query();
 
         // Abandon an in-flight post-ANALYZE stats refresh. Its nested statement
         // is a read-only SELECT, so dropping it never has to block.
