@@ -1684,7 +1684,7 @@ mod tests {
             &[SortOrder::Asc],
             try_vec![CollationSeq::BINARY].unwrap(),
             try_vec![None].unwrap(),
-            2048,
+            3072,
             64,
             io.clone(),
             crate::TempStore::File,
