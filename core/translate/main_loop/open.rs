@@ -633,60 +633,68 @@ pub(super) fn emit_table_read_start(
                         })
                     };
 
-                    // A key with an IN column runs the seek once for each IN
-                    // value. A seek that finds no row goes to the next value.
-                    let in_values = seek_def
-                        .in_key_component()
-                        .map(|(key_pos, source)| {
-                            emit_in_values_loop_start(
-                                program,
-                                table_references,
-                                &t_ctx.resolver,
-                                index.as_ref(),
-                                source,
-                                key_pos,
-                                loop_end,
-                            )
+                    // A key with IN columns runs the seek once for each
+                    // combination of the IN values. The loop of the first IN
+                    // column is the outer loop. A seek that finds no row goes
+                    // to the next value of the last IN column.
+                    let in_loops = emit_in_values_loops_start(
+                        program,
+                        table_references,
+                        &t_ctx.resolver,
+                        index.as_ref(),
+                        seek_def,
+                        loop_end,
+                    )?;
+                    let seek_loop_end =
+                        in_loops.last().map_or(loop_end, |meta| meta.next_val_label);
+                    let in_levels: SmallVec<[InValuesLevel; 2]> = seek_def
+                        .in_key_components()
+                        .zip(in_loops.iter())
+                        .map(|((key_pos, _), meta)| InValuesLevel {
+                            key_pos,
+                            cursor_id: meta.ephemeral_cursor_id,
+                            next_value: meta.next_val_label,
                         })
-                        .transpose()?;
-                    let seek_loop_end = in_values
-                        .as_ref()
-                        .map_or(loop_end, |meta| meta.next_val_label);
-                    let in_values_cursor_id =
-                        in_values.as_ref().map(|meta| meta.ephemeral_cursor_id);
+                        .collect();
                     // A seek on an IN key that misses stops on the first row
-                    // after the key. The IN values before the value in that
-                    // row cannot match, so the loop skips them. This is
-                    // possible only when the IN column is the last column of
-                    // the key, and when the loop reads the values in the
-                    // order of the scan. The values must be a literal list,
-                    // because the values of a subquery are not encoded and
-                    // sorted as the index sorts them.
-                    let in_values_skip = match (seek_def.in_key_component(), in_values.as_ref()) {
-                        (Some((key_pos, InSeekSource::LiteralList { .. })), Some(meta))
-                            if index.as_ref().is_some_and(|index| {
-                                index.columns[key_pos].order == SortOrder::Asc
-                            }) && seek_def.iter_dir == IterationDirection::Forwards
-                                && key_pos + 1 == seek_def.prefix.len()
-                                && matches!(
-                                    seek_def.start.last_component,
-                                    SeekKeyComponent::None
-                                )
-                                && matches!(
-                                    seek_def.end.last_component,
-                                    SeekKeyComponent::None
-                                ) =>
-                        {
-                            Some(InValuesSkip {
-                                cursor_id: meta.ephemeral_cursor_id,
-                                key_pos,
-                                next_value: meta.outer_loop_start,
-                                values_end: loop_end,
-                            })
-                        }
-                        _ => None,
-                    };
-                    t_ctx.meta_in_seeks[joined_table_index] = in_values;
+                    // after the key. The values of the last IN column before
+                    // the value in that row cannot match, so the loop skips
+                    // them. This is possible only when the IN column is the
+                    // last column of the key, and when the loop reads the
+                    // values in the order of the scan. The values must be a
+                    // literal list, because the values of a subquery are not
+                    // encoded and sorted as the index sorts them. When the
+                    // key has no value left for this column, the loop goes
+                    // on with the next value of the column before it.
+                    let in_values_skip =
+                        match (seek_def.in_key_components().last(), in_loops.last()) {
+                            (Some((key_pos, InSeekSource::LiteralList { .. })), Some(meta))
+                                if index.as_ref().is_some_and(|index| {
+                                    index.columns[key_pos].order == SortOrder::Asc
+                                }) && seek_def.iter_dir == IterationDirection::Forwards
+                                    && key_pos + 1 == seek_def.prefix.len()
+                                    && matches!(
+                                        seek_def.start.last_component,
+                                        SeekKeyComponent::None
+                                    )
+                                    && matches!(
+                                        seek_def.end.last_component,
+                                        SeekKeyComponent::None
+                                    ) =>
+                            {
+                                Some(InValuesSkip {
+                                    cursor_id: meta.ephemeral_cursor_id,
+                                    key_pos,
+                                    next_value: meta.outer_loop_start,
+                                    values_end: in_loops
+                                        .len()
+                                        .checked_sub(2)
+                                        .map_or(loop_end, |outer| in_loops[outer].next_val_label),
+                                })
+                            }
+                            _ => None,
+                        };
+                    t_ctx.meta_in_seeks[joined_table_index] = in_loops;
 
                     let max_registers = seek_def
                         .size(&seek_def.start)
@@ -702,8 +710,8 @@ pub(super) fn emit_table_read_start(
                         seek_loop_end,
                         index.as_ref(),
                     );
-                    if let Some(cursor_id) = in_values_cursor_id {
-                        seek_emitter = seek_emitter.with_in_values(cursor_id);
+                    if !in_levels.is_empty() {
+                        seek_emitter = seek_emitter.with_in_values(in_levels);
                     }
                     if let Some(skip) = in_values_skip {
                         seek_emitter = seek_emitter.with_in_values_skip(skip);
@@ -756,7 +764,7 @@ pub(super) fn emit_table_read_start(
                         loop_start,
                         loop_end,
                     )?;
-                    t_ctx.meta_in_seeks[joined_table_index] = Some(meta);
+                    t_ctx.meta_in_seeks[joined_table_index] = SmallVec::from_buf([meta]);
                 }
             }
         }

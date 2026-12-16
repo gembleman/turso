@@ -3527,7 +3527,7 @@ impl Operation {
                 };
                 // An IN column seeks once for each IN value, so the search
                 // can touch more than one row.
-                if !idx.unique || seek_def.in_key_component().is_some() {
+                if !idx.unique || seek_def.in_key_components().next().is_some() {
                     return false;
                 }
                 // All index columns must have equality constraints.
@@ -4539,13 +4539,14 @@ impl SeekDef {
             .is_some_and(|component| component.in_values.is_some())
     }
 
-    /// The position and the values of the IN column of the key, if the key
-    /// has one.
-    pub(super) fn in_key_component(&self) -> Option<(usize, &InSeekSource)> {
+    /// The positions and the values of the IN columns of the key, from the
+    /// first column to the last. The search reads the values of each column in
+    /// a loop of its own, the first IN column in the outer loop.
+    pub(super) fn in_key_components(&self) -> impl Iterator<Item = (usize, &InSeekSource)> {
         self.prefix
             .iter()
             .enumerate()
-            .find_map(|(pos, component)| Some((pos, component.in_values.as_ref()?)))
+            .filter_map(|(pos, component)| Some((pos, component.in_values.as_ref()?)))
     }
 
     /// Whether the key component at `pos` came from a NULL-matching equality
