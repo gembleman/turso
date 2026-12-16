@@ -2305,6 +2305,7 @@ fn in_value_selectivity(
         index,
         params,
         is_rowid,
+        false,
     )
 }
 
