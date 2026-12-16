@@ -727,6 +727,7 @@ pub struct Connection {
     /// Maximum execution time for a single statement on this connection.
     /// `Duration::ZERO` means disabled.
     query_timeout_ms: AtomicU64,
+    slow_query_threshold_ms: AtomicU64,
     /// Cooperative yield interval in VM steps. A statement returns
     /// `StepResult::Yield` after about this many steps. 0 means disabled.
     yield_interval_steps: AtomicU64,
@@ -986,6 +987,7 @@ impl Connection {
             busy_handler: RwLock::new(BusyHandler::None),
             progress_handler: ProgressHandler::new(),
             query_timeout_ms: AtomicU64::new(0),
+            slow_query_threshold_ms: AtomicU64::new(0),
             yield_interval_steps: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
@@ -5110,6 +5112,17 @@ impl Connection {
     /// Get the query timeout duration.
     pub fn get_query_timeout_ms(&self) -> u64 {
         self.query_timeout_ms.load(Ordering::SeqCst)
+    }
+
+    /// Sets the run time from which a statement on this connection logs a `warn!` with its
+    /// SQL and elapsed time (target `turso_core::slow_query`). `Duration::ZERO` disables it.
+    pub fn set_slow_query_threshold(&self, duration: Duration) {
+        let millis = duration.as_millis().min(u128::from(u64::MAX)) as u64;
+        self.slow_query_threshold_ms.store(millis, Ordering::SeqCst);
+    }
+
+    pub fn get_slow_query_threshold_ms(&self) -> u64 {
+        self.slow_query_threshold_ms.load(Ordering::SeqCst)
     }
 
     /// Makes statements on this connection return [`StepResult::Yield`] after
