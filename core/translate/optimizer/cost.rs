@@ -930,6 +930,7 @@ mod tests {
             eq: Some(EqConstraintRef {
                 constraint_pos: 0,
                 null_matching,
+                in_values: None,
             }),
             lower_bound: None,
             upper_bound: None,
