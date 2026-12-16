@@ -1351,9 +1351,11 @@ pub(super) fn table_constraints_from_where_clause(
                     })
                 }),
             } {
-                // FIXME: An IN on the first index column still uses
-                // [crate::translate::plan::Search::InSeek].
-                if is_in_key && (position_in_index == 0 || index.ephemeral) {
+                // An IN on the first index column is a key column only when
+                // another IN column follows it, see
+                // [fill_usable_constraints_for_lhs_mask]. A key with that one
+                // IN column is the job of [crate::translate::plan::Search::InSeek].
+                if is_in_key && index.ephemeral {
                     continue;
                 }
                 // An index seek compares keys with the index column's
@@ -1662,12 +1664,48 @@ pub(super) fn usable_constraints_for_lhs_mask(
 /// Like [usable_constraints_for_lhs_mask], but it writes the refs into `usable`,
 /// which must be empty. A caller that tries many candidates can use one buffer
 /// for all of them, and the refs are not copied when the function returns.
+///
+/// The key can hold more than one IN column, as in SQLite: the search seeks
+/// once for each combination of the IN values. A key whose only IN column is
+/// its first column is not built here: that search is
+/// [crate::translate::plan::Search::InSeek], which also reads rowids and
+/// subqueries.
 #[turso_macros::spec(ensures: usable_constraints_form_seek_prefix(usable))]
 pub(super) fn fill_usable_constraints_for_lhs_mask(
     constraints: &[Constraint],
     refs: &[ConstraintRef],
     lhs_mask: &TableMask,
     table_idx: usize,
+    usable: &mut SmallVec<[RangeConstraintRef; 2]>,
+) {
+    fill_usable_constraints(constraints, refs, lhs_mask, table_idx, true, usable);
+    drop_lone_leading_in_key(constraints, refs, lhs_mask, table_idx, usable);
+}
+
+/// When the key starts with an IN column and has no other IN column, build
+/// it again without the IN column at the start. The key is then what the
+/// planner built before a key could start with an IN column.
+pub fn drop_lone_leading_in_key(
+    constraints: &[Constraint],
+    refs: &[ConstraintRef],
+    lhs_mask: &TableMask,
+    table_idx: usize,
+    usable: &mut SmallVec<[RangeConstraintRef; 2]>,
+) {
+    if usable.first().is_some_and(RangeConstraintRef::is_in_key)
+        && usable.iter().filter(|cref| cref.is_in_key()).count() == 1
+    {
+        usable.clear();
+        fill_usable_constraints(constraints, refs, lhs_mask, table_idx, false, usable);
+    }
+}
+
+fn fill_usable_constraints(
+    constraints: &[Constraint],
+    refs: &[ConstraintRef],
+    lhs_mask: &TableMask,
+    table_idx: usize,
+    allow_leading_in: bool,
     usable: &mut SmallVec<[RangeConstraintRef; 2]>,
 ) {
     turso_debug_assert!(refs.is_sorted_by_key(|x| x.index_col_pos));
@@ -1732,13 +1770,14 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
             // can participate in the seek key.
             break;
         }
-        if usable.last().is_some_and(RangeConstraintRef::is_in_key) {
-            // FIXME: SQLite also uses the key columns after an IN column. The
-            // seek key stops at the IN column until the loop code supports
-            // more than one IN column and a range after an IN column.
-            break;
-        }
         let operator = constraints[cref.constraint_vec_pos].operator;
+        let after_in = usable.last().is_some_and(RangeConstraintRef::is_in_key);
+        if !allow_leading_in
+            && usable.is_empty()
+            && matches!(operator, ConstraintOperator::In { .. })
+        {
+            continue;
+        }
         let table_col_pos = constraints[cref.constraint_vec_pos].table_col_pos;
         if is_equality_operator(operator)
             && usable
@@ -1783,6 +1822,18 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                 },
                 _ => continue,
             },
+            Some(
+                ast::Operator::Greater
+                | ast::Operator::GreaterEquals
+                | ast::Operator::Less
+                | ast::Operator::LessEquals,
+            ) if after_in => {
+                // FIXME: SQLite also uses a range on the column after an IN
+                // column. The loop code could seek once for each IN value
+                // with the range as the last key column, but nothing tests
+                // that yet, so the seek key stops at the IN column.
+                break;
+            }
             Some(ast::Operator::Greater) | Some(ast::Operator::GreaterEquals) => {
                 RangeConstraintRef {
                     table_col_pos,

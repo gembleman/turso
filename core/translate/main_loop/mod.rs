@@ -1,5 +1,7 @@
 use crate::ast::{Expr, SortOrder, SubqueryType, TableInternalId};
 
+use smallvec::SmallVec;
+
 use super::{
     aggregation::{emit_aggregate_step, AggArgumentSource, BareColumnRowCheck},
     emitter::{
@@ -59,13 +61,13 @@ pub(crate) use body::LoopBodyEmitter;
 pub(crate) use close::CloseLoop;
 use close::{emit_autoindex, AutoIndexResult};
 use in_seek::{
-    emit_in_seek_end, emit_in_seek_key, emit_in_seek_start, emit_in_values_loop_start,
+    emit_in_seek_end, emit_in_seek_key, emit_in_seek_start, emit_in_values_loops_start,
     open_in_seek_source_cursor,
 };
 pub(crate) use init::{init_distinct, InitLoop};
 use multi_index::emit_multi_index_scan_loop;
 pub(crate) use open::OpenLoop;
-use seek::{InValuesSkip, SeekEmitter};
+use seek::{InValuesLevel, InValuesSkip, SeekEmitter};
 
 #[derive(Debug)]
 pub(super) struct LeftJoinMetadata {
