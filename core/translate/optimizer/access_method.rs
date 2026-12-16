@@ -195,6 +195,14 @@ impl ChosenBtreeCandidate {
     }
 }
 
+/// The IN term that starts the seek key of the best B-tree candidate. A key
+/// can start with an IN column only when another IN column follows, so the
+/// key reads a part of the rows of an IN seek on that term and that index.
+pub(super) struct LeadingInKey {
+    index: Option<Arc<Index>>,
+    term: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ChosenInSeekCandidate {
     pub(super) index: Option<Arc<Index>>,
@@ -740,6 +748,7 @@ impl AccessMethodSearch<'_, '_> {
     ///
     /// A branch of a multi-index scan passes its own constraints, its own terms and
     /// one input row.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn choose_best_in_seek_candidate(
         &self,
         rhs_constraints: &TableConstraints,
@@ -747,6 +756,7 @@ impl AccessMethodSearch<'_, '_> {
         input_cardinality: f64,
         best_cost: Cost,
         read_mode: BranchReadMode,
+        leading_in_of_best_key: Option<&LeadingInKey>,
     ) -> Result<Option<ChosenInSeekCandidate>> {
         let Self {
             planning_context,
@@ -845,6 +855,16 @@ impl AccessMethodSearch<'_, '_> {
                 if !matches {
                     continue;
                 }
+                if leading_in_of_best_key.is_some_and(|key| {
+                    key.term == constraint.where_clause_pos.0
+                        && match (&key.index, &candidate.index) {
+                            (Some(key_index), Some(index)) => Arc::ptr_eq(key_index, index),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                }) {
+                    continue;
+                }
 
                 // The seek compares with the index's collation, and `open_loop`
                 // removes duplicate IN values with it, so it must be the
@@ -900,13 +920,18 @@ impl AccessMethodSearch<'_, '_> {
         Ok(best_in_seek)
     }
 
-    fn consider_in_seek_access_method(&self, best_cost: Cost) -> Result<Option<AccessMethod>> {
+    fn consider_in_seek_access_method(
+        &self,
+        best_cost: Cost,
+        leading_in_of_best_key: Option<&LeadingInKey>,
+    ) -> Result<Option<AccessMethod>> {
         self.choose_best_in_seek_candidate(
             self.rhs_constraints,
             self.planning_context.where_clause,
             self.input_cardinality,
             best_cost,
             BranchReadMode::FullRow,
+            leading_in_of_best_key,
         )?
         .map(|chosen| -> Result<AccessMethod> {
             Ok(AccessMethod {
@@ -1032,6 +1057,17 @@ impl AccessMethodSearch<'_, '_> {
             return Ok(None);
         }
 
+        let leading_in_of_best_key = best
+            .constraint_refs
+            .first()
+            .filter(|cref| cref.is_in_key())
+            .and_then(|cref| cref.eq.as_ref())
+            .map(|eq| LeadingInKey {
+                index: best.index.clone(),
+                term: rhs_constraints.constraints[eq.constraint_pos]
+                    .where_clause_pos
+                    .0,
+            });
         let access_base_row_count = best.base_row_count;
         let estimated_rows_per_outer_row = if best.constraint_refs.is_empty() {
             *access_base_row_count
@@ -1201,9 +1237,10 @@ impl AccessMethodSearch<'_, '_> {
         // Skip alternative access methods (in-seek, multi-index) when INDEXED BY or NOT INDEXED
         // is specified — the user explicitly requested a specific index or no index.
         if rhs_table.indexed.is_none() && rhs_table.btree().is_some_and(|b| b.has_rowid) {
-            if let Some(in_seek_method) =
-                self.consider_in_seek_access_method(best_cost_with_filters)?
-            {
+            if let Some(in_seek_method) = self.consider_in_seek_access_method(
+                best_cost_with_filters,
+                leading_in_of_best_key.as_ref(),
+            )? {
                 let mut in_seek_method = in_seek_method;
                 if let AccessMethodParams::InSeek { index, .. } = &in_seek_method.params {
                     if let Some(index) = partial_index(index.as_ref()) {
