@@ -240,6 +240,13 @@ impl PartialEq for AnalyzeStats {
 }
 
 impl AnalyzeStats {
+    /// Same rows and same load mark. `==` compares the rows only, but a rescan
+    /// that finds the same rows still has to replace the stale mark, or a new
+    /// connection would rescan on every connect.
+    fn same_load(&self, other: &Self) -> bool {
+        self == other && self.loaded == other.loaded
+    }
+
     pub fn new(rules: &'static dyn IdentRules) -> Self {
         Self {
             rules,
@@ -494,7 +501,7 @@ fn install_analyze_stats(conn: &Arc<Connection>, stats: AnalyzeStats) -> Result<
     let connection_schema = conn.schema.read().clone();
     let mut shared = conn.db.schema.lock();
     if Arc::ptr_eq(&connection_schema, &shared) {
-        if shared.analyze_stats != stats {
+        if !shared.analyze_stats.same_load(&stats) {
             Schema::try_make_mut(&mut shared)?.analyze_stats = stats.clone();
         }
         let shared_schema = shared.clone();
@@ -516,7 +523,7 @@ fn install_analyze_stats(conn: &Arc<Connection>, stats: AnalyzeStats) -> Result<
         schema.schema_version
     })?;
     let mut shared = conn.db.schema.lock();
-    if shared.schema_version == schema_version && shared.analyze_stats != stats {
+    if shared.schema_version == schema_version && !shared.analyze_stats.same_load(&stats) {
         Schema::try_make_mut(&mut shared)?.analyze_stats = stats;
     }
     Ok(())
