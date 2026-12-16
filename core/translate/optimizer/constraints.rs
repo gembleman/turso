@@ -620,28 +620,63 @@ fn selectivity_index_for_column<'a>(
     available_indexes: &'a AvailableIndexes,
     column_pos: usize,
 ) -> Option<&'a Index> {
+    first_index_with_usable_selectivity(
+        schema,
+        table_reference,
+        available_indexes.btree_indexes_for_column(table_reference.internal_id, column_pos),
+    )
+}
+
+/// Find an index whose first key is `expr`. A term on `expr` then gets the
+/// selectivity of a term on an indexed column. Without it, an equality on an
+/// indexed expression counts as unindexed, and a scan that stops at LIMIT can
+/// look as cheap as the index seek.
+fn selectivity_index_for_expression<'a>(
+    schema: &Schema,
+    table_reference: &JoinedTable,
+    available_indexes: &'a AvailableIndexes,
+    expr: &ast::Expr,
+) -> Option<&'a Index> {
+    first_index_with_usable_selectivity(
+        schema,
+        table_reference,
+        available_indexes
+            .indexes_for_table(table_reference.internal_id)
+            .into_iter()
+            .flat_map(|indexes| indexes.iter())
+            .map(Arc::as_ref)
+            .filter(|index| {
+                index.index_method.is_none()
+                    && index_expression_position(index, expr, table_reference) == Some(0)
+            }),
+    )
+}
+
+fn first_index_with_usable_selectivity<'a>(
+    schema: &Schema,
+    table_reference: &JoinedTable,
+    mut indexes: impl Iterator<Item = &'a Index>,
+) -> Option<&'a Index> {
     let table_stats = schema
         .analyze_stats
         .table_stats(table_reference.namespace.id, table_reference.table.name());
-    available_indexes
-        .btree_indexes_for_column(table_reference.internal_id, column_pos)
-        .find(|index| {
-            if index.unique && index.columns.len() == 1 {
-                return true;
-            }
-            let Some(table_stats) = table_stats else {
-                return true;
-            };
-            table_stats.index_stat(&index.name).is_some_and(|idx_stat| {
-                matches!(
-                    (
-                        idx_stat.total_rows,
-                        idx_stat.avg_rows_per_distinct_prefix.first()
-                    ),
-                    (Some(total), Some(&avg_rows)) if total > 0 && avg_rows > 0
-                )
-            })
+    indexes.find(|index| {
+        if index.unique && index.columns.len() == 1 {
+            return true;
+        }
+        let Some(table_stats) = table_stats else {
+            return true;
+        };
+        table_stats.index_stat(&index.name).is_some_and(|idx_stat| {
+            matches!(
+                (
+                    idx_stat.total_rows,
+                    idx_stat.avg_rows_per_distinct_prefix.first()
+                ),
+                (Some(total), Some(&avg_rows)) if total > 0 && avg_rows > 0
+            )
         })
+    })
 }
 
 fn expression_matches_table(
@@ -1066,7 +1101,18 @@ pub(super) fn table_constraints_from_where_clause(
                         subqueries,
                     ) =>
                     {
-                        (None, Some(Box::new(constrained.clone())), false, None, None)
+                        (
+                            None,
+                            Some(Box::new(constrained.clone())),
+                            false,
+                            None,
+                            selectivity_index_for_expression(
+                                schema,
+                                table_reference,
+                                available_indexes,
+                                constrained,
+                            ),
+                        )
                     }
                     _ => continue,
                 };
