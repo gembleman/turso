@@ -274,18 +274,7 @@ pub(super) fn estimate_index_cost(
     } else {
         let table_pages_count = (base_row_count / params.rows_per_table_page).max(1.0);
         let selectivity = rows_per_seek / base_row_count.max(1.0);
-        let clustered_pages = selectivity * table_pages_count;
-        // The rows of one key are not next to each other in the table. In a
-        // nested-loop join, the lookups of the next keys land on other pages, so
-        // each lookup is a seek that reads a page of its own, at the cost of a
-        // page in the buffer pool, as for the pages that repeated range seeks
-        // read again. A seek that runs once reads the rows of its range in order.
-        let pages_per_search = if input_cardinality <= 1.0 {
-            clustered_pages
-        } else {
-            clustered_pages.max(rows_per_seek * params.cache_reuse_factor)
-        };
-        input_cardinality * pages_per_search
+        input_cardinality * selectivity * table_pages_count
     };
 
     let io_cost = seek_cost + leaf_scan_cost + table_lookup_cost;
