@@ -1,0 +1,118 @@
+# ORDER BY rowid after equality on every index column, with LIMIT.
+# Index entries with the same key are in rowid order, so the index seek gives
+# the order and no scan or sort is needed. An equality on an indexed expression
+# must be estimated as selective as an equality on an indexed column, or a scan
+# that stops at LIMIT looks as cheap as the seek.
+
+@database :memory:
+
+setup expr_index {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, url TEXT);
+    CREATE INDEX t_key ON t (LOWER(TRIM(title)));
+    INSERT INTO t VALUES (5, ' Foo ', 'u5'), (2, 'foo', ''), (9, 'FOO', 'u9'),
+        (1, 'bar', 'u1'), (7, 'foo', 'u7'), (3, 'foo ', 'u3');
+}
+
+setup column_index {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, title TEXT, url TEXT);
+    CREATE INDEX t_title ON t (title);
+    INSERT INTO t VALUES (5, 'foo', 'u5'), (2, 'foo', ''), (9, 'foo', 'u9'),
+        (1, 'bar', 'u1'), (7, 'foo', 'u7'), (3, 'foo', 'u3');
+}
+
+setup multi_column_index {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, url TEXT);
+    CREATE INDEX t_ab ON t (a, LOWER(b));
+    INSERT INTO t VALUES (5, 'x', 'Y', 'u5'), (2, 'x', 'y', ''), (9, 'x', 'Y', 'u9'),
+        (1, 'x', 'z', 'u1'), (7, 'w', 'y', 'u7'), (3, 'x', 'y', 'u3');
+}
+
+@setup expr_index
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test expression-index-order-by-id-limit-plan {
+    EXPLAIN QUERY PLAN
+    SELECT url FROM t WHERE LOWER(TRIM(title)) = 'foo' AND url <> '' ORDER BY id ASC LIMIT 1;
+}
+expect {
+    1|0|0|SEARCH t USING INDEX t_key (LOWER (TRIM (title))=?)
+}
+
+@setup expr_index
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test expression-index-order-by-id-desc-limit-plan {
+    EXPLAIN QUERY PLAN
+    SELECT url FROM t WHERE LOWER(TRIM(title)) = 'foo' ORDER BY id DESC LIMIT 1;
+}
+expect {
+    1|0|0|SEARCH t USING INDEX t_key (LOWER (TRIM (title))=?)
+}
+
+@setup expr_index
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test expression-index-order-by-rowid-limit-plan {
+    EXPLAIN QUERY PLAN
+    SELECT url FROM t WHERE LOWER(TRIM(title)) = 'foo' ORDER BY rowid LIMIT 2;
+}
+expect {
+    1|0|0|SEARCH t USING INDEX t_key (LOWER (TRIM (title))=?)
+}
+
+@setup column_index
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test column-index-order-by-id-limit-plan {
+    EXPLAIN QUERY PLAN
+    SELECT url FROM t WHERE title = 'foo' AND url <> '' ORDER BY id ASC LIMIT 1;
+}
+expect {
+    1|0|0|SEARCH t USING INDEX t_title (title=?)
+}
+
+@setup expr_index
+test expression-index-smallest-id-with-url {
+    SELECT url FROM t WHERE LOWER(TRIM(title)) = 'foo' AND url <> '' ORDER BY id ASC LIMIT 1;
+}
+expect {
+    u3
+}
+
+@setup expr_index
+test expression-index-largest-id {
+    SELECT id, url FROM t WHERE LOWER(TRIM(title)) = 'foo' ORDER BY id DESC LIMIT 1;
+}
+expect {
+    9|u9
+}
+
+@setup column_index
+test column-index-smallest-id-with-url {
+    SELECT url FROM t WHERE title = 'foo' AND url <> '' ORDER BY id ASC LIMIT 1;
+}
+expect {
+    u3
+}
+
+@setup column_index
+test column-index-largest-id {
+    SELECT id FROM t WHERE title = 'foo' ORDER BY id DESC LIMIT 1;
+}
+expect {
+    9
+}
+
+@setup multi_column_index
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test multi-column-index-order-by-id-limit-plan {
+    EXPLAIN QUERY PLAN
+    SELECT url FROM t WHERE a = 'x' AND LOWER(b) = 'y' AND url <> '' ORDER BY id ASC LIMIT 1;
+}
+expect {
+    1|0|0|SEARCH t USING INDEX t_ab (a=? AND LOWER (b)=?)
+}
+
+@setup multi_column_index
+test multi-column-index-smallest-id-with-url {
+    SELECT url FROM t WHERE a = 'x' AND LOWER(b) = 'y' AND url <> '' ORDER BY id ASC LIMIT 1;
+}
+expect {
+    u3
+}
