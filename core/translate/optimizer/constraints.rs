@@ -4,6 +4,7 @@ use super::{
 };
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, SortOrder, TableInternalId};
+use crate::stats::TableStat;
 use crate::translate::expr::comparison_affinity;
 use crate::translate::expr_context::{ExprContext, ExprProperties, TableMetadata};
 use crate::{
@@ -14,8 +15,8 @@ use crate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
             as_binary_components, bound_to_table, do_comparison_affinity, expr_is_volatile,
-            expr_references_outer_query,
-            get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
+            expr_references_outer_query, get_expr_affinity, truth_test_rhs, unwrap_parens,
+            walk_expr_mut, WalkControl,
         },
         expression_index::index_expression_position,
         plan::{
@@ -439,6 +440,12 @@ fn estimate_in_selectivity(in_list_len: f64, row_count: f64, not: bool) -> f64 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SelectivityProbe {
+    is_rowid: bool,
+    is_join_probe: bool,
+}
+
 /// Estimate the selectivity of a constraint based on the operator, column type, and ANALYZE stats.
 ///
 /// When ANALYZE stats are available, we use:
@@ -450,19 +457,14 @@ fn estimate_in_selectivity(in_list_len: f64, row_count: f64, not: bool) -> f64 {
 ///
 /// Falls back to hardcoded estimates when stats are unavailable.
 fn estimate_selectivity(
-    schema: &Schema,
+    table_stats: Option<&TableStat>,
     table_reference: &JoinedTable,
     column: Option<&Column>,
     index: Option<&Index>,
     op: ConstraintOperator,
     params: &CostModelParams,
-    is_rowid: bool,
-    is_join_probe: bool,
+    probe: SelectivityProbe,
 ) -> f64 {
-    // Get ANALYZE stats for this table if available
-    let table_stats = schema
-        .analyze_stats
-        .table_stats(table_reference.namespace.id, table_reference.table.name());
     let row_count = table_stats.and_then(|s| s.row_count).unwrap_or(0);
 
     match op {
@@ -474,7 +476,7 @@ fn estimate_selectivity(
                     &table_reference.table,
                     Table::BTree(table) if table.primary_key_columns.len() == 1
                 );
-            let is_pk_or_rowid_alias = is_rowid
+            let is_pk_or_rowid_alias = probe.is_rowid
                 || column.is_some_and(|c| c.is_rowid_alias())
                 || is_single_column_primary_key;
 
@@ -516,7 +518,7 @@ fn estimate_selectivity(
                     // `sel_eq_indexed`: the leading column may have few distinct
                     // values, and an IN seek on (a, b) must still beat a prefix
                     // seek on a.
-                    if is_join_probe {
+                    if probe.is_join_probe {
                         return (params.rows_per_join_probe_key / params.rows_per_table_fallback)
                             .min(1.0);
                     }
@@ -567,15 +569,21 @@ fn estimate_constraint_selectivity(
     } else {
         operator
     };
+    // ANALYZE stats of this table, if available
+    let table_stats = schema
+        .analyze_stats
+        .table_stats(table_reference.namespace.id, table_reference.table.name());
     estimate_selectivity(
-        schema,
+        table_stats,
         table_reference,
         column,
         index,
         operator,
         params,
-        is_rowid,
-        is_join_probe,
+        SelectivityProbe {
+            is_rowid,
+            is_join_probe,
+        },
     )
 }
 
