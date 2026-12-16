@@ -526,7 +526,7 @@ pub(in crate::translate) fn emit_materialized_build_inputs(
             let build_read_is_in_seek = match &build_table.op {
                 Operation::Search(Search::InSeek { .. }) => true,
                 Operation::Search(Search::Seek { seek_def, .. }) => {
-                    seek_def.in_key_component().is_some()
+                    seek_def.in_key_components().next().is_some()
                 }
                 _ => false,
             };
