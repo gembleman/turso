@@ -307,7 +307,7 @@ impl HashEntry {
             Value::Null | Value::Numeric(_) => 0,
         };
         let heap_size: usize = values.iter().map(value_heap_size).sum();
-        std::mem::size_of::<Self>() + values.len() * std::mem::size_of::<Value>() + heap_size
+        std::mem::size_of::<Self>() + std::mem::size_of_val(values) + heap_size
     }
 
     /// Estimate the memory used by one DISTINCT entry.
