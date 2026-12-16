@@ -174,6 +174,10 @@ pub(super) struct ChosenBtreeCandidate {
     pub(super) constraint_refs: SmallVec<[RangeConstraintRef; 2]>,
     pub(super) base_row_count: RowCountEstimate,
     pub(super) cost: Cost,
+    /// The rows of the seek on the key before the first IN column, when this
+    /// key was limited to that seek (see [prefix_seek_limit]). The key does
+    /// not return more rows than that seek.
+    pub(super) rows_limit: Option<f64>,
 }
 
 impl ChosenBtreeCandidate {
@@ -185,6 +189,7 @@ impl ChosenBtreeCandidate {
             constraint_refs: SmallVec::new(),
             base_row_count,
             cost: Cost(0.0),
+            rows_limit: None,
         }
     }
 }
@@ -398,12 +403,8 @@ impl AccessMethodSearch<'_, '_> {
                 // better worst case, and the cut key is tried only for an
                 // order that the full key cannot give. SQLite also keeps the
                 // IN column in the key without stats.
-                let has_stats = candidate.index.as_ref().is_some_and(|index| {
-                    analyze_stats
-                        .table_stats(rhs_table.namespace.id, rhs_table.table.name())
-                        .and_then(|table_stats| table_stats.index_stat(&index.name))
-                        .is_some()
-                });
+                let has_stats =
+                    has_stats_for_candidate(rhs_table, analyze_stats, candidate.index.as_deref());
                 let for_order = maybe_order_target.is_some() && !full_key_is_ordered;
                 if !has_stats && !for_order {
                     continue;
@@ -582,6 +583,34 @@ impl AccessMethodSearch<'_, '_> {
                     Some(&analyze_ctx),
                 ),
             };
+            // Without stats, a key that adds IN columns to an equality prefix on
+            // the same index is limited to the seek on that prefix, as SQLite
+            // does in whereLoopAdjustCost. Else its cost grows with the length
+            // of the IN list, and a multi-index OR, which costs the same for
+            // every length, beats the seek on a long list.
+            let mut rows_limit = None;
+            if cut.is_none()
+                && !has_stats_for_candidate(rhs_table, analyze_stats, candidate.index.as_deref())
+            {
+                if let Some(index_info) = index_info {
+                    if let Some((prefix_cost, prefix_rows)) = prefix_seek_limit(
+                        index_info,
+                        &rhs_constraints.constraints,
+                        &usable_constraint_refs,
+                        input_cardinality,
+                        candidate_base_row_count,
+                        tree_depth,
+                        is_index_ordered,
+                        params,
+                        &analyze_ctx,
+                    ) {
+                        if prefix_cost < cost {
+                            cost = prefix_cost;
+                        }
+                        rows_limit = Some(prefix_rows);
+                    }
+                }
+            }
             let rows_read = match index_info {
                 Some(index_info) if !usable_constraint_refs.is_empty() => estimate_rows_per_seek(
                     index_info,
@@ -690,6 +719,7 @@ impl AccessMethodSearch<'_, '_> {
                 constraint_refs: std::mem::take(&mut usable_constraint_refs),
                 base_row_count: candidate_base_row_count,
                 cost,
+                rows_limit,
             };
         }
 
@@ -983,13 +1013,14 @@ impl AccessMethodSearch<'_, '_> {
                 index: best.index.as_ref(),
                 stats: analyze_stats,
             };
-            estimate_rows_per_seek(
+            let rows = estimate_rows_per_seek(
                 index_info,
                 &rhs_constraints.constraints,
                 &best.constraint_refs,
                 access_base_row_count,
                 Some(&analyze_ctx),
-            )
+            );
+            best.rows_limit.map_or(rows, |limit| rows.min(limit))
         };
         let mut consumed_where_terms = consumed_where_terms_from_constraint_refs(
             &rhs_constraints.constraints,
@@ -1386,6 +1417,62 @@ fn consume_partial_index_predicate_terms(
 }
 
 /// Whether a constraint of the table is an `IN` that can drive an IN seek.
+/// Whether the index has ANALYZE stats.
+fn has_stats_for_candidate(
+    rhs_table: &JoinedTable,
+    analyze_stats: &crate::stats::AnalyzeStats,
+    index: Option<&Index>,
+) -> bool {
+    index.is_some_and(|index| {
+        analyze_stats
+            .table_stats(rhs_table.namespace.id, rhs_table.table.name())
+            .and_then(|table_stats| table_stats.index_stat(&index.name))
+            .is_some()
+    })
+}
+
+/// The cost and the rows of the seek on the key before its first IN column,
+/// when the key has IN columns after an equality prefix that is not empty.
+/// SQLite limits a seek that adds columns to a seek on the same index to the
+/// cost and the rows of the shorter seek (whereLoopAdjustCost, where.c).
+#[allow(clippy::too_many_arguments)]
+fn prefix_seek_limit(
+    index_info: IndexInfo,
+    constraints: &[Constraint],
+    key: &[RangeConstraintRef],
+    input_cardinality: f64,
+    base_row_count: RowCountEstimate,
+    tree_depth: f64,
+    is_index_ordered: bool,
+    params: &CostModelParams,
+    analyze_ctx: &AnalyzeCtx,
+) -> Option<(Cost, f64)> {
+    let first_in = key.iter().position(RangeConstraintRef::is_in_key)?;
+    if first_in == 0 {
+        return None;
+    }
+    let prefix = &key[..first_in];
+    let cost = estimate_seek_cost(
+        index_info,
+        constraints,
+        prefix,
+        input_cardinality,
+        base_row_count,
+        tree_depth,
+        is_index_ordered,
+        params,
+        Some(analyze_ctx),
+    );
+    let rows = estimate_rows_per_seek(
+        index_info,
+        constraints,
+        prefix,
+        base_row_count,
+        Some(analyze_ctx),
+    );
+    Some((cost, rows))
+}
+
 pub(super) fn has_in_seek_constraint(constraints: &TableConstraints) -> bool {
     constraints
         .constraints
