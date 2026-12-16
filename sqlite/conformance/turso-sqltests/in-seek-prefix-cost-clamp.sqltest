@@ -1,0 +1,56 @@
+@database :memory:
+
+# An IN seek after an equality prefix costs no more than a seek on the prefix
+# alone, as in SQLite (whereLoopAdjustCost). The cost of the IN seek grows with
+# the length of the IN list, while a multi-index OR over the same index costs
+# the same for every length, so without the limit a long list switched the
+# plan to the multi-index OR. The expectations match the program address with
+# \d+.
+
+setup keyed_rows {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, x TEXT NOT NULL, title TEXT, UNIQUE (k, x));
+    INSERT INTO t VALUES (1, 1, 'p1', 'one'), (2, 2, 'p1', 'two'), (3, 2, 'p2', 'three'), (4, 2, 'p3', 'four'), (5, 3, 'p1', 'five'), (6, 2, 'p9', 'six');
+}
+
+@setup keyed_rows
+test five-value-in-with-three-or-branches-keeps-the-in-seek {
+    EXPLAIN QUERY PLAN SELECT title FROM t
+    WHERE k = 2 AND x IN ('p1', 'p2', 'p3', 'p4', 'p5')
+    AND ((k = 1 AND x = 'p1') OR (k = 2 AND x = 'p2') OR (k = 3 AND x = 'p1'));
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH t USING INDEX sqlite_autoindex_t_1 \(k=\? AND x=\?\)
+}
+
+@setup keyed_rows
+test five-value-in-with-three-or-branches-returns-matching-rows {
+    SELECT title FROM t
+    WHERE k = 2 AND x IN ('p1', 'p2', 'p3', 'p4', 'p5')
+    AND ((k = 1 AND x = 'p1') OR (k = 2 AND x = 'p2') OR (k = 3 AND x = 'p1'))
+    ORDER BY title;
+}
+expect {
+    three
+}
+
+@setup keyed_rows
+test long-in-with-three-or-branches-keeps-the-in-seek {
+    EXPLAIN QUERY PLAN SELECT title FROM t
+    WHERE k = 2 AND x IN ('p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8', 'p9', 'p10', 'p11', 'p12', 'p13', 'p14', 'p15', 'p16', 'p17', 'p18', 'p19', 'p20', 'p21', 'p22', 'p23', 'p24', 'p25', 'p26', 'p27', 'p28', 'p29', 'p30')
+    AND ((k = 1 AND x = 'p1') OR (k = 2 AND x = 'p2') OR (k = 3 AND x = 'p1'));
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH t USING INDEX sqlite_autoindex_t_1 \(k=\? AND x=\?\)
+}
+
+@setup keyed_rows
+test in-list-with-or-branches-inside-the-list-returns-rows {
+    SELECT title FROM t
+    WHERE k = 2 AND x IN ('p1', 'p2', 'p3', 'p4', 'p5', 'p9')
+    AND ((k = 2 AND x = 'p9') OR (k = 2 AND x = 'p1') OR (k = 3 AND x = 'p1'))
+    ORDER BY title;
+}
+expect {
+    six
+    two
+}
