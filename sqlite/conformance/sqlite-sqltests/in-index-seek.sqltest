@@ -1722,6 +1722,7 @@ expect {
 @skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
 snapshot in-key-skip-bytecode {
     SELECT count(*) FROM ko WHERE EXISTS (SELECT 1 FROM ks WHERE ks.a = ko.x AND ks.b IN (6, 7, 8, 9, 10));
+}
 
 # IN on an index column that follows an equality prefix: with an index on
 # (source, item_id), `source = ? AND item_id IN (...)` seeks (source, v) once
