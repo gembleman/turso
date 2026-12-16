@@ -2127,8 +2127,8 @@ impl PartitionSplit {
 }
 
 /// Size of an entry in a chunk: its length prefix and its serialized form.
-fn chunk_entry_size(entry: &HashEntry) -> usize {
-    let entry_size = entry.serialized_size();
+fn chunk_entry_size(entry: &HashEntry, num_keys: usize) -> usize {
+    let entry_size = entry.serialized_size(num_keys);
     varint_len(entry_size as u64) + entry_size
 }
 
@@ -2139,12 +2139,13 @@ fn write_entries_chunk(
     file: &Arc<dyn File>,
     file_offset: u64,
     entries: &[HashEntry],
+    num_keys: usize,
     io_state: Arc<AtomicSpillIOState>,
 ) -> Result<(usize, Completion)> {
     let mut entry_sizes = Vec::try_with_capacity_ext(entries.len())?;
     let mut total_size = 0usize;
     for entry in entries {
-        let entry_size = entry.serialized_size();
+        let entry_size = entry.serialized_size(num_keys);
         entry_sizes.try_push(entry_size)?;
         total_size += varint_len(entry_size as u64) + entry_size;
     }
@@ -2152,7 +2153,7 @@ fn write_entries_chunk(
     data.try_reserve_exact(total_size)?;
     for (entry, &entry_size) in entries.iter().zip(entry_sizes.iter()) {
         write_varint_to_vec(entry_size as u64, &mut data);
-        entry.append_to(&mut data);
+        entry.append_to(num_keys, &mut data);
     }
     turso_assert!(data.len() == total_size, "serialized size mismatch");
     let buffer = Buffer::new(data);
@@ -2178,6 +2179,7 @@ fn poll_chunk_entries(
     file_offset: u64,
     size_bytes: usize,
     expected_entries: usize,
+    num_keys: usize,
 ) -> IOResultOr<Vec<HashEntry>> {
     loop {
         match reader.io_state.get() {
@@ -2191,7 +2193,7 @@ fn poll_chunk_entries(
                 let len = reader.len.load(atomic::Ordering::Acquire);
                 let entries = {
                     let data = reader.buffer.read();
-                    decode_spill_chunk(&data[..len], expected_entries)?
+                    decode_spill_chunk(&data[..len], expected_entries, num_keys)?
                 };
                 reader.len.store(0, atomic::Ordering::Release);
                 reader.buffer.write().clear();
@@ -2216,7 +2218,11 @@ fn poll_chunk_entries(
 }
 
 /// Decode the entries of one spilled chunk.
-fn decode_spill_chunk(data: &[u8], expected_entries: usize, num_keys: usize) -> Result<Vec<HashEntry>> {
+fn decode_spill_chunk(
+    data: &[u8],
+    expected_entries: usize,
+    num_keys: usize,
+) -> Result<Vec<HashEntry>> {
     let data_len = data.len();
     let mut entries = Vec::try_with_capacity_ext(expected_entries)?;
     let mut offset = 0;
@@ -3216,8 +3222,11 @@ impl HashTable {
         let num_keys = self.num_keys;
         let use_small_distinct_entries = self.aggregate_distinct.is_some();
         let spill_state = self.spill_state.as_mut().expect("Spill state must exist");
-        let Some((completion, mem_freed)) =
-            spill_state.spill(num_keys, partition_indices, use_small_distinct_entries, |partition| {
+        let Some((completion, mem_freed)) = spill_state.spill(
+            num_keys,
+            partition_indices,
+            use_small_distinct_entries,
+            |partition| {
                 if let Some(metrics) = metrics.as_deref_mut() {
                     let chunk_size = partition
                         .chunks
@@ -3235,7 +3244,8 @@ impl HashTable {
                         .spill_max_partition_bytes
                         .max(partition.total_size_bytes() as u64);
                 }
-            })?
+            },
+        )?
         else {
             return Ok(None);
         };
@@ -4268,7 +4278,8 @@ impl HashTable {
                         .expect("loaded DISTINCT part has a value set")
                         .insert_spill_entry(&parse_buf[start..end], &self.collations)?;
                 } else {
-                    let (entry, consumed) = HashEntry::deserialize(&parse_buf[start..end], num_keys)?;
+                    let (entry, consumed) =
+                        HashEntry::deserialize(&parse_buf[start..end], num_keys)?;
                     turso_assert!(
                         consumed == entry_len as usize,
                         "expected to consume entire entry"
@@ -5111,7 +5122,8 @@ impl HashTable {
                         &file,
                         file_offset,
                         size_bytes,
-                        num_entries
+                        num_entries,
+                        self.num_keys
                     ));
                     entries.reverse();
                     split.pending = entries;
@@ -5173,7 +5185,7 @@ impl HashTable {
             let spill_state = self.spill_state.as_mut().expect("spill state must exist");
             let mut entry_sizes = Vec::try_with_capacity_ext(buffer.entries.len())?;
             for entry in &buffer.entries {
-                entry_sizes.try_push(chunk_entry_size(entry))?;
+                entry_sizes.try_push(chunk_entry_size(entry, self.num_keys))?;
             }
             let (file_offset, num_entries) = match spill_state.free_extents.take(&entry_sizes) {
                 Some((file_offset, num_entries, _)) => (file_offset, num_entries),
@@ -5185,6 +5197,7 @@ impl HashTable {
             &file,
             file_offset,
             &buffer.entries[..num_entries],
+            self.num_keys,
             sub.io_state.clone(),
         )?;
         let mem_bytes: usize = buffer.entries[..num_entries]
@@ -5422,8 +5435,11 @@ impl HashTable {
             let expected_entries = chunk.num_entries;
             let data_len = partition.buffer_len();
 
-            let entries =
-                decode_spill_chunk(&partition.read_buffer.read()[..data_len], expected_entries, num_keys)?;
+            let entries = decode_spill_chunk(
+                &partition.read_buffer.read()[..data_len],
+                expected_entries,
+                num_keys,
+            )?;
 
             partition.buffer_len.store(0, atomic::Ordering::Release);
             partition.read_buffer.write().clear();
@@ -9003,7 +9019,7 @@ mod hashtests {
         let mut ht = HashTable::new(config, Arc::new(MemoryIO::new())).unwrap();
         for (rowid, key) in rows {
             let inserted = ht
-                .insert(vec![Value::from_i64(key)], rowid, vec![], None)
+                .insert_row(vec![Value::from_i64(key)], rowid, None)
                 .unwrap();
             assert!(matches!(inserted, IOResult::Done(())));
         }
@@ -9504,7 +9520,7 @@ mod hashtests {
             .unwrap();
         let sizes: Vec<u64> = entries
             .iter()
-            .map(|e| chunk_entry_size(e) as u64)
+            .map(|e| chunk_entry_size(e, 1) as u64)
             .try_collect()
             .unwrap();
 
@@ -9588,6 +9604,7 @@ mod hashtests {
                     chunk.file_offset,
                     chunk.size_bytes,
                     chunk.num_entries,
+                    1,
                 )
                 .unwrap()
                 {
