@@ -503,7 +503,7 @@ fn default_rows_for_join_probe_prefix(
     let range_selectivity: f64 =
         range_selectivity(constraints, &usable_constraint_refs[eq_prefix_len..]);
     Some(
-        (default_rows * range_selectivity)
+        (default_rows * in_seeks_per_search(usable_constraint_refs) * range_selectivity)
             .min(*base_row_count)
             .max(1.0),
     )
