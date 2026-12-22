@@ -8285,7 +8285,7 @@ fn typer_reads_engine_order_keys_in_each_journal_mode() {
         );
         check(
             "SELECT m.v, j.v FROM m JOIN m AS j ON m.c = j.a",
-            &["SCAN m", "SEARCH j USING INDEX sqlite_autoindex_m_1 (a=?)"],
+            &["SCAN m AS j", "SEARCH m USING INDEX m_c (c=?)"],
             &["'five'|'three'"],
         );
         assert_eq!(
