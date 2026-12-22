@@ -289,7 +289,7 @@ fn slow_query_logs_only_at_or_above_threshold(tmp_db: TempDatabase) -> anyhow::R
     let logged = slow_query_log(&conn, Duration::from_millis(1));
     assert!(logged.contains("slow query"), "no slow log: {logged:?}");
     assert!(logged.contains("elapsed_ms="), "{logged:?}");
-    assert!(logged.contains("sql=SELECT count(*)"), "{logged:?}");
+    assert!(logged.contains(r#"sql="SELECT count(*)"#), "{logged:?}");
     assert!(logged.contains("param_count=1"), "{logged:?}");
     assert!(
         !logged.contains("987654321"),
