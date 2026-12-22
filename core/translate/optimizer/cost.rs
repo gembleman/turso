@@ -914,6 +914,7 @@ mod tests {
             comparison_affinity: None,
             null_matching,
             collation: None,
+            typed: false,
             constraining_expr_is_volatile: false,
         }
     }
