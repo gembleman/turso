@@ -132,7 +132,7 @@ pub struct Constraint {
     pub collation: Option<CollationSeq>,
     /// The typer chose the operator of the term, so `collation` is the order
     /// of the column's type. See [KeyUse::typed].
-    typed: bool,
+    pub(super) typed: bool,
     /// Whether the constraining expression calls a volatile function, such as
     /// `random()`. A term the loop evaluates for each row then compares the
     /// column with a different value in each row.
