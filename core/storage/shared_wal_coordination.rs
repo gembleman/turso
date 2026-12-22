@@ -1381,7 +1381,7 @@ impl MappedSharedWalCoordination {
     }
 
     /// Return this mapping's durable owner identity.
-    pub(super) const fn owner_record(&self) -> SharedOwnerRecord {
+    pub(crate) const fn owner_record(&self) -> SharedOwnerRecord {
         self.owner_record
     }
 
@@ -1523,7 +1523,7 @@ impl MappedSharedWalCoordination {
         requires: self.local_lock_state.lock().writer_lock_held,
         ensures: self.header().max_frame.load(Ordering::Acquire) >= max_frame,
     )]
-    pub(super) fn publish_commit(
+    pub(crate) fn publish_commit(
         &self,
         max_frame: u64,
         checksum_1: u32,
@@ -1882,7 +1882,7 @@ impl MappedSharedWalCoordination {
     }
 
     /// Attempt to acquire the writer lock for this mapping.
-    pub(super) fn try_acquire_writer(&self, owner: SharedOwnerRecord) -> bool {
+    pub(crate) fn try_acquire_writer(&self, owner: SharedOwnerRecord) -> bool {
         let mut local = self.local_lock_state.lock();
         if local.writer_lock_held {
             return false;
@@ -1918,7 +1918,7 @@ impl MappedSharedWalCoordination {
     }
 
     /// Release the writer lock held by this mapping.
-    pub(super) fn release_writer(&self, owner: SharedOwnerRecord) {
+    pub(crate) fn release_writer(&self, owner: SharedOwnerRecord) {
         let mut local = self.local_lock_state.lock();
         turso_assert!(local.writer_lock_held, "writer registry count underflow");
         if self.uses_linux_ofd_locking() {
@@ -2468,7 +2468,7 @@ impl MappedSharedWalCoordination {
     /// When frame_id == 1 and max_frame == 0 (WAL just restarted), the index
     /// is reset to empty before appending.
     #[track_caller]
-    pub(super) fn record_frame(&self, page_id: u64, frame_id: u64) {
+    pub(crate) fn record_frame(&self, page_id: u64, frame_id: u64) {
         let _publish_guard = self.frame_index_publish_lock.lock();
         let header = self.header();
         if frame_id == 1 && header.max_frame.load(Ordering::Acquire) == 0 {

@@ -428,7 +428,7 @@ pub enum OpenDbAsyncPhase {
 }
 
 /// Result of [`Database::read_db_header_buf`].
-enum DbHeaderRead {
+pub(crate) enum DbHeaderRead {
     /// The full 512-byte header was read.
     Full(Arc<Buffer>),
     /// The file is shorter than the header. Only the first `len` bytes of
