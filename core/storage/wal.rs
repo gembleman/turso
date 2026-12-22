@@ -75,7 +75,7 @@ pub struct CheckpointResult {
     /// file is truncated.
     maybe_guard: Option<CheckpointLocks>,
     pub(super) db_truncate_sent: bool,
-    pub(crate) db_sync_sent: bool,
+    pub db_sync_sent: bool,
     /// Whether WAL truncation I/O has been submitted (for TRUNCATE checkpoint mode)
     pub(super) wal_truncate_sent: bool,
     /// Whether WAL sync I/O has been submitted after truncation
