@@ -358,7 +358,7 @@ impl BareColumnRowCheck {
 /// Only COUNT saves values after a spill, and it gets them as one total. Every
 /// other DISTINCT aggregate sees each new value at once, because saved values
 /// come back in a different order and without their subtype.
-pub fn emit_saved_distinct_aggregate_steps(
+pub(super) fn emit_saved_distinct_aggregate_steps(
     program: &mut ProgramBuilder,
     aggregates: &[Aggregate],
     first_aggregate_register: usize,
@@ -393,9 +393,13 @@ pub fn emit_saved_distinct_aggregate_steps(
 /// COUNT(DISTINCT) does this, and `is_count` lets it use its integer bitmap.
 /// An aggregate whose values go through a sorter must not save them, because
 /// the saved values would skip the sorter.
-fn handle_distinct(program: &mut ProgramBuilder, distinctness: &Distinctness, agg_arg_reg: usize) {
+fn handle_distinct(
+    program: &mut ProgramBuilder,
+    distinctness: &Distinctness,
+    agg_arg_reg: usize,
     is_count: bool,
     save_after_spill: bool,
+) {
     let Distinctness::Distinct { ctx, .. } = distinctness else {
         return;
     };
@@ -459,7 +463,7 @@ impl<'a> AggArgumentSource<'a> {
     ///
     /// Only COUNT saves values after a spill, and not when it has ORDER BY
     /// (its values come from a sorter).
-    pub fn emit_distinct(&self, program: &mut ProgramBuilder, reg: usize, is_count: bool) {
+    pub(super) fn emit_distinct(&self, program: &mut ProgramBuilder, reg: usize, is_count: bool) {
         // Saved values come back in partition order and without their
         // subtype, which changes the result of order-dependent aggregates (sum
         // overflow, group_concat order) and of subtype-aware ones
@@ -801,7 +805,7 @@ pub(super) fn translate_aggregation_step(
             )?;
             // Name binding accepts DISTINCT only on one argument.
             if num_args == 1 {
-                handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+                agg_arg_source.emit_distinct(program, expr_reg, false);
             }
             step(expr_reg)
         }
