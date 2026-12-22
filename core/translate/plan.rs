@@ -1081,7 +1081,7 @@ impl DistinctOnRegisters {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum DistinctMethod {
+pub(super) enum DistinctMethod {
     Hash {
         hash_table_id: usize,
     },
@@ -1100,9 +1100,9 @@ enum DistinctMethod {
 /// Translation context for handling DISTINCT columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DistinctCtx {
-    method: DistinctMethod,
+    pub(super) method: DistinctMethod,
     /// Collations for each distinct key column.
-    collations: Vec<CollationSeq>,
+    pub(super) collations: Vec<CollationSeq>,
     /// The label for the on conflict branch.
     /// When a duplicate is found, the program will jump to the offset this label points to.
     pub(super) label_on_conflict: BranchOffset,

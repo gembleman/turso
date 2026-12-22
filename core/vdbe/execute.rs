@@ -18217,7 +18217,7 @@ pub fn op_hash_distinct_count(
         },
         insn
     );
-    let Some(hash_table) = state.hash_tables.get_mut(hash_table_id) else {
+    let Some(hash_table) = hash_table_mut(&mut state.hash_tables, *hash_table_id) else {
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     };

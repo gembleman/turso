@@ -114,7 +114,7 @@ pub struct Constraint {
     /// handles per-LHS-column via `sqlite3VectorFieldSubexpr` — Turso does
     /// not yet plumb per-column affinity into the index-selection path, so
     /// such constraints fall through to scans).
-    comparison_affinity: Option<Affinity>,
+    pub(super) comparison_affinity: Option<Affinity>,
     /// Whether this constraint's seek key can be NULL and still match rows.
     /// True only for `IS` whose constraining value is not known to be
     /// non-NULL. `a IS 5` gets false: a literal 5 is never NULL, so the
@@ -122,7 +122,7 @@ pub struct Constraint {
     /// `a IS other.col` get true — an index (even a UNIQUE one) can store
     /// many NULL keys, so such a constraint can match many rows and its cost
     /// and row estimates must not be taken from equality statistics.
-    null_matching: bool,
+    pub(super) null_matching: bool,
     /// The collation the term compares with (see
     /// [crate::translate::collate::comparison_collation]). An index can serve
     /// the term only when its key column has this collation. For `x IN (...)`
@@ -1237,6 +1237,7 @@ pub(super) fn table_constraints_from_where_clause(
                         expr: None,
                         constraining_expr: None,
                         lhs_mask: rhs_mask,
+                        is_join_probe: false,
                         selectivity: estimate_in_selectivity(estimated_values, row_count, not),
                         usable: false, // `is_in_list_seek_key` decides if an IN is a seek key column
                         outer_join_compatible: can_use_before_null_extension(false),
@@ -1248,7 +1249,6 @@ pub(super) fn table_constraints_from_where_clause(
                         constraining_expr_is_volatile: rhs_is_volatile,
                     });
                 }
-                    is_join_probe: false,
             }
         }
 
@@ -1758,7 +1758,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
 /// When the key starts with an IN column and has no other IN column, build
 /// it again without the IN column at the start. The key is then what the
 /// planner built before a key could start with an IN column.
-pub fn drop_lone_leading_in_key(
+pub(super) fn drop_lone_leading_in_key(
     constraints: &[Constraint],
     refs: &[ConstraintRef],
     lhs_mask: &TableMask,
