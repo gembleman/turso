@@ -522,7 +522,7 @@ Sort  (cost=36.00..36.52 rows=206 width=4)
 159
 }
 expect @tursopg {
-    1|0|0|MULTI-INDEX AND ax (ax_a, ax_d)
-    30|0|0|USE SORTER FOR ORDER BY
+    1|0|0|SEARCH ax USING INDEX ax_d (d>=?)
+    17|0|0|USE SORTER FOR ORDER BY
     159
 }
