@@ -2032,7 +2032,7 @@ mod immutable_record {
             }
         }
 
-        pub(crate) fn as_record_ref(&self) -> ImmutableRecordRef<'_> {
+        pub fn as_record_ref(&self) -> ImmutableRecordRef<'_> {
             ImmutableRecordRef::from_bin_record(self.get_payload())
         }
 
