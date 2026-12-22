@@ -1019,7 +1019,7 @@ pub struct OpenOptions<'a> {
     /// Specifies Cache mode shared | private
     cache: CacheMode,
     /// immutable=1|0 specifies that the database is stored on read-only media
-    immutable: bool,
+    pub(crate) immutable: bool,
     // The encryption cipher
     pub cipher: Option<String>,
     // The encryption key in hex format

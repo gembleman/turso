@@ -210,7 +210,11 @@ impl TableStat {
     }
 
     /// Get or create the per-index statistics bucket for the given index name.
-    fn index_stats_mut(&mut self, rules: &dyn IdentRules, index_name: &str) -> &mut IndexStat {
+    pub(crate) fn index_stats_mut(
+        &mut self,
+        rules: &dyn IdentRules,
+        index_name: &str,
+    ) -> &mut IndexStat {
         let index_name = normalize_ident(rules, index_name);
         self.index_stats.entry(index_name).or_default()
     }
