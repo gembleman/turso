@@ -591,7 +591,7 @@ pub(crate) enum CursorContextKey {
 
 #[derive(Debug)]
 pub struct CursorContext {
-    pub key: CursorContextKey,
+    key: CursorContextKey,
     seek_op: SeekOp,
 }
 
@@ -1438,7 +1438,7 @@ impl BTreeCursor {
         )
     }
 
-    pub(crate) fn new_index(
+    pub fn new_index(
         pager: Arc<Pager>,
         root_page: i64,
         index: &Index,
