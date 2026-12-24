@@ -171,23 +171,49 @@ pub(super) fn estimate_sort_cpu_cost(row_count: f64, params: &CostModelParams) -
     Cost(row_count * row_count.max(1.0).log2() * params.sort_cpu_per_row)
 }
 
-/// Lower the cost of an ordered read that stops after `limit_rows` rows.
+/// The share of the rows that a query with a row count unknown at plan time is
+/// expected to take. PostgreSQL uses the same share in `preprocess_limit`.
+const UNKNOWN_LIMIT_FRACTION: f64 = 0.1;
+
+/// How many rows a LIMIT clause lets a query take.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum RowLimit {
+    /// A count that is written as a literal.
+    Rows(f64),
+    /// A count that the planner cannot know, such as a bound parameter or an
+    /// expression. The planner does not read bound values, because a prepared
+    /// statement runs again with other values.
+    Unknown,
+}
+
+impl RowLimit {
+    /// The expected rows that the query takes out of `all_rows`.
+    pub(super) fn rows_taken(self, all_rows: f64) -> f64 {
+        match self {
+            RowLimit::Rows(rows) => rows.min(all_rows),
+            RowLimit::Unknown => all_rows * UNKNOWN_LIMIT_FRACTION,
+        }
+    }
+}
+
+/// Lower the cost of an ordered read that stops when it has the rows of `limit`.
 ///
 /// A filter that the read does not consume drops rows after the read has paid
 /// for them. The read passes `unconsumed_selectivity` of the rows, so it reads
-/// about `limit_rows / unconsumed_selectivity` rows before it stops, and never
+/// about `rows taken / unconsumed_selectivity` rows before it stops, and never
 /// more than `scanned_rows`. The cost never falls below one descent of the tree.
 pub(super) fn estimate_limit_stopped_cost(
     cost: Cost,
     scanned_rows: f64,
     unconsumed_selectivity: f64,
-    limit_rows: f64,
+    limit: RowLimit,
     tree_depth: f64,
 ) -> Cost {
     if scanned_rows <= 0.0 {
         return cost;
     }
-    let rows_read = (limit_rows / unconsumed_selectivity.max(f64::EPSILON)).min(scanned_rows);
+    let selectivity = unconsumed_selectivity.max(f64::EPSILON);
+    let rows_read = (limit.rows_taken(scanned_rows * selectivity) / selectivity).min(scanned_rows);
     let read_fraction = rows_read / scanned_rows;
     Cost((cost.0 * read_fraction).max(tree_depth.min(cost.0)))
 }

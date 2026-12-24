@@ -1,0 +1,132 @@
+@database :memory:
+
+# A LIMIT or OFFSET that the planner cannot know, such as a parameter or an
+# expression, must value a read that stops early, as a literal LIMIT does. The
+# autoindex of UNIQUE(feed_id, guid) and the ordering index both seek on
+# feed_id; only the ordering index stops at the LIMIT. A unique key that the
+# terms fix gives one row at most, so it wins with every form of LIMIT.
+
+setup feed {
+    CREATE TABLE feed_items (id INTEGER PRIMARY KEY AUTOINCREMENT, feed_id INTEGER NOT NULL, guid TEXT NOT NULL, title TEXT, published_at TEXT, UNIQUE(feed_id, guid));
+    CREATE INDEX idx_published ON feed_items (published_at DESC);
+    CREATE INDEX idx_feed_pub_id ON feed_items (feed_id, published_at DESC, id DESC);
+    CREATE TABLE feeds (id INTEGER PRIMARY KEY);
+    INSERT INTO feeds VALUES (1), (2);
+    INSERT INTO feed_items VALUES (1, 1, 'a', 't1', '2024-01-01'), (2, 1, 'b', 't2', '2024-01-03'), (3, 2, 'c', 't3', '2024-01-02'), (4, 1, 'd', 't4', '2024-01-03'), (5, 2, 'e', 't5', '2024-01-04');
+}
+
+@setup feed
+test literal-limit-reads-the-ordering-index {
+    EXPLAIN QUERY PLAN SELECT title FROM feed_items WHERE feed_id = ? ORDER BY published_at DESC, id DESC LIMIT 51;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH feed_items USING INDEX idx_feed_pub_id \(feed_id=\?\)
+}
+
+@setup feed
+test parameter-limit-reads-the-ordering-index {
+    EXPLAIN QUERY PLAN SELECT title FROM feed_items WHERE feed_id = ? ORDER BY published_at DESC, id DESC LIMIT ?;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH feed_items USING INDEX idx_feed_pub_id \(feed_id=\?\)
+}
+
+@setup feed
+test expression-limit-reads-the-ordering-index {
+    EXPLAIN QUERY PLAN SELECT title FROM feed_items WHERE feed_id = ? ORDER BY published_at DESC, id DESC LIMIT 1 + 50;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH feed_items USING INDEX idx_feed_pub_id \(feed_id=\?\)
+}
+
+@setup feed
+test parameter-offset-reads-the-ordering-index {
+    EXPLAIN QUERY PLAN SELECT title FROM feed_items WHERE feed_id = ? ORDER BY published_at DESC, id DESC LIMIT 51 OFFSET ?;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH feed_items USING INDEX idx_feed_pub_id \(feed_id=\?\)
+}
+
+@setup feed
+test reverse-order-with-parameter-limit-reads-the-ordering-index {
+    EXPLAIN QUERY PLAN SELECT title FROM feed_items WHERE feed_id = ? ORDER BY published_at, id LIMIT ?;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH feed_items USING INDEX idx_feed_pub_id \(feed_id=\?\)
+}
+
+@setup feed
+test union-all-arms-with-parameter-limit-read-the-ordering-index {
+    EXPLAIN QUERY PLAN SELECT * FROM (SELECT * FROM (SELECT title, published_at, id FROM feed_items WHERE feed_id = ? ORDER BY published_at DESC, id DESC LIMIT ?) UNION ALL SELECT * FROM (SELECT title, published_at, id FROM feed_items WHERE feed_id = ? ORDER BY published_at DESC, id DESC LIMIT ?)) ORDER BY published_at DESC, id DESC LIMIT ?;
+}
+expect pattern {
+    (?s)^.*idx_feed_pub_id \(feed_id=\?\).*idx_feed_pub_id \(feed_id=\?\).*$
+}
+
+@setup feed
+test correlated-subquery-with-parameter-limit-reads-the-ordering-index {
+    EXPLAIN QUERY PLAN SELECT (SELECT title FROM feed_items WHERE feed_id = feeds.id ORDER BY published_at DESC, id DESC LIMIT ?) FROM feeds;
+}
+expect pattern {
+    (?s)^.*SEARCH feed_items USING INDEX idx_feed_pub_id \(feed_id=\?\).*$
+}
+
+# A join gets no early stop for any LIMIT. The plan must not depend on the form.
+@setup feed
+test join-with-literal-limit-sorts {
+    EXPLAIN QUERY PLAN SELECT i.title FROM feed_items i JOIN feeds f ON f.id = i.feed_id WHERE i.feed_id = ? ORDER BY i.published_at DESC, i.id DESC LIMIT 51;
+}
+expect pattern {
+    (?s)^.*sqlite_autoindex_feed_items_1.*USE TEMP B-TREE FOR ORDER BY.*$
+}
+
+@setup feed
+test join-with-parameter-limit-sorts {
+    EXPLAIN QUERY PLAN SELECT i.title FROM feed_items i JOIN feeds f ON f.id = i.feed_id WHERE i.feed_id = ? ORDER BY i.published_at DESC, i.id DESC LIMIT ?;
+}
+expect pattern {
+    (?s)^.*sqlite_autoindex_feed_items_1.*USE TEMP B-TREE FOR ORDER BY.*$
+}
+
+@setup feed
+test unique-key-with-literal-limit-seeks-the-unique-index {
+    EXPLAIN QUERY PLAN SELECT title FROM feed_items WHERE feed_id = ? AND guid = ? ORDER BY published_at DESC, id DESC LIMIT 1;
+}
+expect pattern {
+    (?s)^.*SEARCH feed_items USING INDEX sqlite_autoindex_feed_items_1 \(feed_id=\? AND guid=\?\).*$
+}
+
+@setup feed
+test unique-key-with-parameter-limit-seeks-the-unique-index {
+    EXPLAIN QUERY PLAN SELECT title FROM feed_items WHERE feed_id = ? AND guid = ? ORDER BY published_at DESC, id DESC LIMIT ?;
+}
+expect pattern {
+    (?s)^.*SEARCH feed_items USING INDEX sqlite_autoindex_feed_items_1 \(feed_id=\? AND guid=\?\).*$
+}
+
+@setup feed
+test rowid-with-parameter-limit-seeks-the-rowid {
+    EXPLAIN QUERY PLAN SELECT title FROM feed_items WHERE id = ? ORDER BY published_at DESC LIMIT ?;
+}
+expect pattern {
+    \d+\|0\|0\|SEARCH feed_items USING INTEGER PRIMARY KEY \(rowid=\?\)
+}
+
+@setup feed
+test expression-limit-and-offset-return-the-ordered-rows {
+    SELECT id FROM feed_items WHERE feed_id = 1 ORDER BY published_at DESC, id DESC LIMIT 1 + 1 OFFSET 0 + 1;
+}
+expect {
+    2
+    1
+}
+
+@setup feed
+test negative-expression-limit-returns-all-rows {
+    SELECT id FROM feed_items WHERE feed_id = 1 ORDER BY published_at DESC, id DESC LIMIT 0 - 1;
+}
+expect {
+    4
+    2
+    1
+}
