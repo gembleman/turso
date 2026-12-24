@@ -43,8 +43,8 @@ use super::{
     cost::{
         estimate_btree_depth, estimate_cost_for_scan_or_seek, estimate_ephemeral_index_build_cost,
         estimate_index_cost, estimate_limit_stopped_cost, estimate_rows_per_seek,
-        estimate_scan_cost, estimate_seek_cost, estimate_sort_cpu_cost, AnalyzeCtx, Cost,
-        IndexInfo, TableRows,
+        estimate_scan_cost, estimate_seek_cost, estimate_sort_cpu_cost,
+        index_access_is_unique_point_lookup, AnalyzeCtx, Cost, IndexInfo, TableRows,
     },
     join::JoinPlanningContext,
     multi_index::{MultiIndexBranchParams, MultiIndexTableWork},
@@ -308,7 +308,7 @@ impl AccessMethodSearch<'_, '_> {
             schema,
             available_indexes,
             analyze_stats,
-            limit_rows,
+            row_limit,
             params,
             ..
         } = *planning_context;
@@ -378,6 +378,24 @@ impl AccessMethodSearch<'_, '_> {
         // One buffer holds the refs of each candidate in turn. The best candidate
         // takes the refs out of it.
         let mut usable_constraint_refs = SmallVec::new();
+        // A unique key that the terms fix gives at most one row. Then the query
+        // never has the rows of its LIMIT, and no read can stop early.
+        let row_limit = row_limit.filter(|_| {
+            !rhs_constraints.candidates.iter().any(|candidate| {
+                usable_constraint_refs.clear();
+                fill_usable_constraints_for_lhs_mask(
+                    &rhs_constraints.constraints,
+                    &candidate.refs,
+                    lhs_mask,
+                    rhs_table_idx,
+                    &mut usable_constraint_refs,
+                );
+                index_access_is_unique_point_lookup(
+                    candidate.index.as_deref(),
+                    &usable_constraint_refs,
+                )
+            })
+        });
         // Estimate cost for each candidate index (including the rowid index) and
         // keep the best candidate.
         //
@@ -639,7 +657,7 @@ impl AccessMethodSearch<'_, '_> {
                     params,
                 );
 
-            if let Some(limit_rows) = limit_rows.filter(|_| is_index_ordered) {
+            if let Some(row_limit) = row_limit.filter(|_| is_index_ordered) {
                 // The ordered read stops at LIMIT, but it still reads the rows
                 // that its filters drop before it finds that many. It evaluates
                 // the IN filters on those rows only, so the stop scales the
@@ -666,7 +684,7 @@ impl AccessMethodSearch<'_, '_> {
                     path_cost,
                     scanned_rows,
                     unconsumed_selectivity,
-                    limit_rows,
+                    row_limit,
                     tree_depth,
                 );
                 // The cost kept in the choice has no IN filter cost.
@@ -674,7 +692,7 @@ impl AccessMethodSearch<'_, '_> {
                     cost,
                     scanned_rows,
                     unconsumed_selectivity,
-                    limit_rows,
+                    row_limit,
                     tree_depth,
                 );
             }

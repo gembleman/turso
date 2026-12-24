@@ -32,7 +32,7 @@ use crate::{
             cost::{
                 estimate_rows_per_seek, index_access_is_unique_point_lookup,
                 rows_per_leaf_page_for_index, where_expr_steps, AnalyzeCtx, Cost, IndexInfo,
-                RowCountEstimate, TableRows,
+                RowCountEstimate, RowLimit, TableRows,
             },
             order::plan_satisfies_order_target,
         },
@@ -53,7 +53,7 @@ pub(crate) struct JoinPlanningContext<'a> {
     pub(super) maybe_order_target: Option<&'a OrderTarget>,
     /// Rows the read must produce before the query stops, when the read
     /// gives the final order and nothing between it and LIMIT drops rows.
-    pub limit_rows: Option<f64>,
+    pub(super) row_limit: Option<RowLimit>,
     /// Stop growing a join plan after it costs more than another query form.
     pub(super) cost_limit: Option<Cost>,
     /// Whether this table read may build an automatic index.
@@ -1401,7 +1401,7 @@ fn compute_best_join_order<'a>(
         initial_input_cardinality,
         JoinPlanningContext {
             maybe_order_target,
-            limit_rows: None,
+            row_limit: None,
             cost_limit: None,
             allow_automatic_index: resolver.automatic_index,
             resolver,

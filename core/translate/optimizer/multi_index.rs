@@ -1315,7 +1315,7 @@ mod tests {
         plan(&AccessMethodSearch {
             planning_context: &JoinPlanningContext {
                 maybe_order_target: None,
-                limit_rows: None,
+                row_limit: None,
                 cost_limit: None,
                 allow_automatic_index: false,
                 resolver: &Resolver::empty_for_tests(),
