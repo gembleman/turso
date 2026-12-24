@@ -1550,7 +1550,7 @@ fn has_stats_for_candidate(
 /// when the key has IN columns after an equality prefix that is not empty.
 /// SQLite limits a seek that adds columns to a seek on the same index to the
 /// cost and the rows of the shorter seek (whereLoopAdjustCost, where.c).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn prefix_seek_limit(
     index_info: IndexInfo,
     constraints: &[Constraint],
