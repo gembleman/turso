@@ -1710,3 +1710,37 @@ fn terms_of_a_clause_compute_a_shared_operand_one_time(db: TempDatabase) {
             .has_calls_of_function("length", calls);
     }
 }
+
+#[turso_macros::test]
+fn test_ordered_read_with_bound_limit(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, g TEXT, at INTEGER, UNIQUE(k, g))",
+    )?;
+    conn.execute("CREATE INDEX t_k_at ON t(k, at DESC, id DESC)")?;
+    conn.execute("INSERT INTO t VALUES (1, 1, 'a', 10), (2, 1, 'b', 30), (3, 2, 'c', 20), (4, 1, 'd', 30), (5, 2, 'e', 40)")?;
+
+    let mut stmt =
+        conn.prepare("SELECT id FROM t WHERE k = ? ORDER BY at DESC, id DESC LIMIT ? OFFSET ?")?;
+    // One statement runs with each pair, so its plan cannot depend on a value.
+    for (limit, offset, expected) in [
+        (1, 0, vec![4]),
+        (2, 1, vec![2, 1]),
+        (-1, 0, vec![4, 2, 1]),
+        (10, -1, vec![4, 2, 1]),
+        (0, 0, vec![]),
+    ] {
+        stmt.reset()?;
+        stmt.bind_at(1.try_into()?, Value::from_i64(1))?;
+        stmt.bind_at(2.try_into()?, Value::from_i64(limit))?;
+        stmt.bind_at(3.try_into()?, Value::from_i64(offset))?;
+
+        let mut ids = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            ids.push(row.get::<i64>(0)?);
+            Ok(())
+        })?;
+        assert_eq!(ids, expected, "LIMIT {limit} OFFSET {offset}");
+    }
+    Ok(())
+}
