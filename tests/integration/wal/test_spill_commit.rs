@@ -144,6 +144,7 @@ fn test_full_rollback_after_spills() -> anyhow::Result<()> {
 #[test]
 fn test_cache_flush_during_a_suspended_insert_with_overflow() -> anyhow::Result<()> {
     check_flush_during_statement(
+        "flush-insert.db",
         "INSERT INTO t VALUES (600, zeroblob(20000))",
         "SELECT count(*) FROM t WHERE length(v) = 20000 AND id = 600",
         1,
@@ -153,6 +154,7 @@ fn test_cache_flush_during_a_suspended_insert_with_overflow() -> anyhow::Result<
 #[test]
 fn test_cache_flush_during_a_suspended_delete() -> anyhow::Result<()> {
     check_flush_during_statement(
+        "flush-delete.db",
         "DELETE FROM t WHERE id = 500",
         "SELECT count(*) FROM t WHERE id = 500",
         0,
@@ -162,6 +164,7 @@ fn test_cache_flush_during_a_suspended_delete() -> anyhow::Result<()> {
 #[test]
 fn test_cache_flush_during_a_suspended_balance() -> anyhow::Result<()> {
     check_flush_during_statement(
+        "flush-balance.db",
         "INSERT INTO t SELECT value, zeroblob(1000) FROM generate_series(21, 60)",
         "SELECT count(*) FROM t WHERE id <= 60",
         60,
@@ -192,10 +195,16 @@ fn test_wal_insert_end_does_not_commit_raw_frames_without_a_commit_frame() -> an
 
 /// Runs `sql` in a transaction and flushes the cache each time the statement
 /// waits for IO, then commits and checks a reopened database.
-fn check_flush_during_statement(sql: &str, check: &str, expected: i64) -> anyhow::Result<()> {
+/// `path` must differ between tests: a process shares a database by its path.
+fn check_flush_during_statement(
+    path: &str,
+    sql: &str,
+    check: &str,
+    expected: i64,
+) -> anyhow::Result<()> {
     let io = Arc::new(QueuedIo::new());
     let open = || -> anyhow::Result<Arc<Connection>> {
-        let db = Database::open_file(io.clone(), "flush.db", Arc::new(SqliteDialect))?;
+        let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect))?;
         Ok(db.connect(ConnectOpts::new(SessionRole::Superuser))?)
     };
     let setup = open()?;
