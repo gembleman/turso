@@ -634,6 +634,7 @@ impl PageCache {
         if !(page.is_dirty() && page.has_wal_tag() && Self::released(page)) {
             return false;
         }
+        page.assert_written_content_unchanged();
         page.clear_dirty_keep_wal_tag();
         self.notify_page_clean(key);
         true
@@ -812,6 +813,7 @@ impl PageCache {
             let evictable = Self::evictable(page);
 
             if evictable && entry.ref_bit == CLEAR {
+                page.assert_written_content_unchanged();
                 turso_assert!(
                     Self::counted_as_evictable(page),
                     "mismatched evictable count state"
@@ -887,6 +889,21 @@ impl PageCache {
         self.clock_hand = std::ptr::null_mut();
         self.evictable_count = 0;
         Ok(())
+    }
+
+    /// Checks each clean page that was written since the last call. The
+    /// commit calls it, because a change that did not call `Pager::add_dirty`
+    /// is lost from then on.
+    #[cfg(debug_assertions)]
+    pub(super) fn check_written_pages(&mut self) {
+        for &entry_ptr in self.map.values() {
+            // SAFETY: the map holds pointers to live entries of the queue.
+            let page = unsafe { &(*entry_ptr).page };
+            if !page.is_dirty() {
+                page.assert_written_content_unchanged();
+                page.forget_written_content();
+            }
+        }
     }
 
     /// Returns the cached pages with pgno greater than `max_page_num`.
@@ -2431,6 +2448,22 @@ mod tests {
                 tx_dirty_pages.len()
             );
             cache.verify_cache_integrity();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "page changed without Pager::add_dirty")]
+    fn test_eviction_of_a_changed_written_page_panics() {
+        let mut cache = PageCache::new_with_spill(2, true);
+        let key = insert_page(&mut cache, 2);
+        let page = cache.peek(&key, false).unwrap();
+        // As a spill: the write takes the content, then the page is clean.
+        page.set_write_pending();
+        page.get_contents().as_ptr()[100] ^= 1;
+        drop(page);
+        for id in 3..=10 {
+            insert_page(&mut cache, id);
         }
     }
 

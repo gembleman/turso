@@ -147,6 +147,10 @@ mod page_inner {
         /// The WAL frame number this page was loaded from (0 if loaded from main DB file)
         /// This tracks which version of the page we have in memory
         pub(super) wal_tag: AtomicU64,
+        /// The hash of the content that the last write of this page took. Debug
+        /// builds use it to find a change that did not call `Pager::add_dirty`.
+        #[cfg(debug_assertions)]
+        pub(super) written_hash: Option<u64>,
         /// The actual page data buffer. None if not loaded.
         buffer: Option<Arc<Buffer>>,
         /// Start and length of the bytes of `buffer`, kept next to it so a page
@@ -186,6 +190,8 @@ mod page_inner {
                 header_offset: Self::header_offset_of(id),
                 pin_count: AtomicUsize::new(0),
                 wal_tag: AtomicU64::new(TAG_UNSET),
+                #[cfg(debug_assertions)]
+                written_hash: None,
                 buffer: None,
                 data_ptr: std::ptr::NonNull::dangling(),
                 data_len: 0,
@@ -1066,6 +1072,7 @@ impl Page {
     /// almost never should be called explicitly - instead [Pager::add_dirty] method must be used
     pub(super) fn set_dirty(&self) {
         tracing::debug!("set_dirty(page={})", self.get().id());
+        self.forget_written_content();
         self.clear_wal_tag();
         self.get().flags.fetch_or(PAGE_DIRTY, Ordering::Release);
     }
@@ -1235,11 +1242,49 @@ impl Page {
     /// Mark page as having a WAL write in progress.
     /// This is set before starting a spill/cacheflush so we can detect
     /// if the page was modified during the write.
-    fn set_write_pending(&self) {
+    pub(super) fn set_write_pending(&self) {
         tracing::debug!("set_write_pending(page={})", self.get().id());
+        self.remember_written_content();
         self.get()
             .wal_tag
             .store(TAG_WRITE_PENDING, Ordering::Release);
+    }
+
+    /// A page that was written and not dirtied again must keep its content,
+    /// because the commit does not write it again. These three functions check
+    /// this in debug builds and do nothing in release builds.
+    #[inline]
+    fn remember_written_content(&self) {
+        #[cfg(debug_assertions)]
+        {
+            self.get().written_hash = Some(self.content_hash());
+        }
+    }
+
+    #[inline]
+    pub(super) fn forget_written_content(&self) {
+        #[cfg(debug_assertions)]
+        {
+            self.get().written_hash = None;
+        }
+    }
+
+    #[inline]
+    pub(super) fn assert_written_content_unchanged(&self) {
+        #[cfg(debug_assertions)]
+        if let Some(written) = self.get().written_hash {
+            turso_assert!(
+                written == self.content_hash(),
+                "page changed without Pager::add_dirty after it was written",
+                { "page_id": self.get().id() }
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn content_hash(&self) -> u64 {
+        use std::hash::BuildHasher;
+        rustc_hash::FxBuildHasher.hash_one(self.get_contents().as_ptr())
     }
 
     #[inline]
@@ -4883,6 +4928,8 @@ impl Pager {
                         .map(|id| id as usize)
                         .collect();
                     self.mark_pages_written(dirty);
+                    #[cfg(debug_assertions)]
+                    self.page_cache.write().check_written_pages();
                     // Spills and cache flushes can leave no page to write. The
                     // transaction still needs a commit frame, which carries the
                     // database size, so it writes page 1, as SQLite does.
@@ -5286,6 +5333,7 @@ impl Pager {
         if let Some(page) = cached_page {
             let content = page.get_contents();
             content.as_ptr().copy_from_slice(raw_page);
+            page.forget_written_content();
             turso_assert!(
                 page.get().id() == header.page_number as usize,
                 "page has unexpected id"
