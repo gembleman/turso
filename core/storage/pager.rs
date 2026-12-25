@@ -1406,20 +1406,16 @@ enum CommitState {
     PrepareWalSync,
     /// Get DB size (mostly from page cache - but in rare cases we can read it from disk)
     GetDbSize,
-    /// Scan the next batch of at most `IOV_MAX` dirty pages and issue concurrent
-    /// reads for its evicted (spilled) pages. The commit writes one batch before
-    /// it scans the next one, so that it keeps the pages and frames of one batch
-    /// in memory, and not those of the whole transaction.
-    ScanAndIssueReads { db_size: u32 },
-    /// Wait for all batched reads of evicted pages to complete.
-    WaitBatchedReads { db_size: u32 },
+    /// List the next batch of at most `IOV_MAX` dirty pages. The commit writes
+    /// one batch before it lists the next one, so that it keeps the frames of
+    /// one batch in memory, and not those of the whole transaction.
+    CollectDirtyPages { db_size: u32 },
     /// Recompute the checksums that spills made stale when they wrote over
     /// frames of this transaction, because the commit frames continue the
     /// chain. This runs after the last step that can insert a page into the
     /// cache, since an insert can spill and make checksums stale again.
     RewriteStaleChecksums { db_size: u32 },
-    /// Collect the pages of the batch (now all available), prepare their WAL
-    /// frames and submit the write.
+    /// Prepare the WAL frames of the pages of the batch and submit the write.
     PrepareFrames { db_size: u32 },
     /// The write of a batch is in flight. The next batch follows, if any.
     WaitWrites { db_size: u32 },
@@ -1522,8 +1518,8 @@ pub enum BtreePageAllocMode {
 
 /// This will keep track of the state of current cache commit in order to not repeat work
 struct CommitInfo {
-    /// Group the reads or writes of the current step are added to. Taken
-    /// and built by `commit_completion` when the step waits on it.
+    /// Group of the WAL writes. Taken and built by `commit_completion` when
+    /// `WaitWrites` waits on it.
     group: Option<CompletionGroup>,
     /// The built `group`, cached so re-entries wait on the same completion.
     completion_group: Option<Completion>,
@@ -1531,7 +1527,7 @@ struct CommitInfo {
     pending_sync: Option<PendingSync>,
     state: CommitState,
     /// The dirty pages of the current batch.
-    page_sources: Vec<PageSource>,
+    batch_pages: Vec<PageRef>,
     /// The dirty pages with a smaller number are in this batch or an earlier one.
     next_page_id: u32,
     /// The prepared batches. A batch keeps its frames until they are written.
@@ -1542,15 +1538,6 @@ struct CommitInfo {
 struct PendingSync {
     completion: Completion,
     data_sync_retry: bool,
-}
-
-/// Represents a dirty page that will be committed to the log.
-enum PageSource {
-    /// Cache resident page. The reference keeps the page in the cache while the
-    /// commit waits for the reads of the batch.
-    Cached(PageRef),
-    /// A page read from disk because it was spilled/evicted from cache
-    Evicted(PageRef),
 }
 
 impl CommitInfo {
@@ -1570,16 +1557,16 @@ impl CommitInfo {
             }
         }
         self.state = CommitState::PrepareWal;
-        self.page_sources.clear();
+        self.batch_pages.clear();
         self.prepared_frames.clear();
         self.next_page_id = 0;
     }
 
     /// Start a batch, with space for `n` pages but at most `IOV_MAX`.
     fn start_batch(&mut self, n: usize) {
-        self.page_sources.clear();
-        self.page_sources.reserve(n.min(IOV_MAX));
-        self.group = Some(CompletionGroup::new(|_| {}));
+        self.batch_pages.clear();
+        self.batch_pages.reserve(n.min(IOV_MAX));
+        self.group = None;
         self.completion_group = None;
     }
 
@@ -2165,8 +2152,6 @@ enum SpillState {
 enum CacheFlushStep {
     /// Yield to caller with pending I/O, resume with given phase
     Yield(CacheFlushState, IOCompletions),
-    /// Continue immediately to next phase (no I/O wait)
-    Continue(CacheFlushState),
     /// Flush complete, return accumulated completions
     Done(Vec<Completion>),
 }
@@ -2176,30 +2161,11 @@ enum CacheFlushState {
     #[default]
     Init,
     WalPrepareStart {
-        dirty_ids: Vec<usize>,
         completion: Completion,
     },
     WalPrepareFinish {
-        dirty_ids: Vec<usize>,
         completion: Completion,
     },
-    /// The collection state is boxed, because each connection keeps a
-    /// `CacheFlushState` and few connections flush their cache.
-    Collecting(Box<CollectingState>),
-    WaitingForRead {
-        state: Box<CollectingState>,
-        page_id: usize,
-        page: PageRef,
-        completion: Completion,
-    },
-}
-
-#[derive(Default)]
-pub struct CollectingState {
-    dirty_ids: Vec<usize>,
-    current_idx: usize,
-    collected_pages: Vec<PageRef>,
-    pub completions: Vec<Completion>,
 }
 
 impl Pager {
@@ -2236,7 +2202,7 @@ impl Pager {
                 pending_sync: None,
                 state: CommitState::PrepareWal,
                 prepared_frames: Vec::new(),
-                page_sources: Vec::new(),
+                batch_pages: Vec::new(),
                 next_page_id: 0,
             }),
             syncing: Arc::new(AtomicBool::new(false)),
@@ -4383,9 +4349,6 @@ impl Pager {
                     *self.cacheflush_state.write() = next_phase;
                     return Ok(IOResult::IO(io));
                 }
-                CacheFlushStep::Continue(next_phase) => {
-                    *self.cacheflush_state.write() = next_phase;
-                }
                 CacheFlushStep::Done(completions) => {
                     *self.cacheflush_state.write() = CacheFlushState::Init;
                     return Ok(IOResult::Done(completions));
@@ -4404,30 +4367,19 @@ impl Pager {
     ) -> Result<CacheFlushStep> {
         match phase {
             CacheFlushState::Init => self.cacheflush_init(wal, page_sz),
-            CacheFlushState::WalPrepareStart {
-                dirty_ids,
-                completion,
-            } => self.cacheflush_wal_prepare_start(wal, dirty_ids, completion),
-            CacheFlushState::WalPrepareFinish {
-                dirty_ids,
-                completion,
-            } => self.cacheflush_wal_prepare_finish(dirty_ids, completion),
-            CacheFlushState::Collecting(state) => self.cacheflush_collect(wal, page_sz, state),
-            CacheFlushState::WaitingForRead {
-                state,
-                page_id,
-                page,
-                completion,
-            } => self.cacheflush_handle_read(wal, page_sz, state, page_id, page, completion),
+            CacheFlushState::WalPrepareStart { completion } => {
+                self.cacheflush_wal_prepare_start(wal, completion)
+            }
+            CacheFlushState::WalPrepareFinish { completion } => {
+                self.cacheflush_wal_prepare_finish(wal, page_sz, completion)
+            }
         }
     }
 
-    /// Init phase: gather dirty page IDs and begin WAL preparation.
+    /// Init phase: begin WAL preparation if there are dirty pages.
     fn cacheflush_init(&self, wal: &Arc<dyn Wal>, page_sz: PageSize) -> Result<CacheFlushStep> {
-        let dirty_ids: Vec<usize> = self.dirty_pages.read().iter().map(|x| x as usize).collect();
-
         // A commit writes all the dirty pages itself.
-        if dirty_ids.is_empty() || self.is_committing() {
+        if self.dirty_pages.read().is_empty() || self.is_committing() {
             return Ok(CacheFlushStep::Done(Vec::new()));
         }
 
@@ -4435,7 +4387,6 @@ impl Pager {
         match wal.prepare_wal_start(page_sz)? {
             Some(completion) => Ok(CacheFlushStep::Yield(
                 CacheFlushState::WalPrepareStart {
-                    dirty_ids,
                     completion: completion.clone(),
                 },
                 IOCompletions(completion),
@@ -4445,7 +4396,6 @@ impl Pager {
                 let completion = wal.prepare_wal_finish(self.get_sync_type())?;
                 Ok(CacheFlushStep::Yield(
                     CacheFlushState::WalPrepareFinish {
-                        dirty_ids,
                         completion: completion.clone(),
                     },
                     IOCompletions(completion),
@@ -4459,13 +4409,11 @@ impl Pager {
     fn cacheflush_wal_prepare_start(
         &self,
         wal: &Arc<dyn Wal>,
-        dirty_ids: Vec<usize>,
         completion: Completion,
     ) -> Result<CacheFlushStep> {
         if !completion.succeeded() {
             return Ok(CacheFlushStep::Yield(
                 CacheFlushState::WalPrepareStart {
-                    dirty_ids,
                     completion: completion.clone(),
                 },
                 IOCompletions(completion),
@@ -4475,7 +4423,6 @@ impl Pager {
         let finish_completion = wal.prepare_wal_finish(self.get_sync_type())?;
         Ok(CacheFlushStep::Yield(
             CacheFlushState::WalPrepareFinish {
-                dirty_ids,
                 completion: finish_completion.clone(),
             },
             IOCompletions(finish_completion),
@@ -4483,147 +4430,60 @@ impl Pager {
     }
 
     #[inline]
-    /// Wait for WAL prepare_finish, then start collecting pages.
+    /// Wait for WAL prepare_finish, then write the dirty pages.
     fn cacheflush_wal_prepare_finish(
         &self,
-        dirty_ids: Vec<usize>,
+        wal: &Arc<dyn Wal>,
+        page_sz: PageSize,
         completion: Completion,
     ) -> Result<CacheFlushStep> {
         if !completion.succeeded() {
             return Ok(CacheFlushStep::Yield(
                 CacheFlushState::WalPrepareFinish {
-                    dirty_ids,
                     completion: completion.clone(),
                 },
                 IOCompletions(completion),
             ));
         }
 
-        Ok(CacheFlushStep::Continue(CacheFlushState::Collecting(
-            Box::new(CollectingState {
-                dirty_ids,
-                current_idx: 0,
-                collected_pages: Vec::new(),
-                completions: Vec::new(),
-            }),
-        )))
-    }
-
-    #[inline]
-    /// Main collection loop: fetch pages from cache, handle evictions, write batches.
-    fn cacheflush_collect(
-        &self,
-        wal: &Arc<dyn Wal>,
-        page_sz: PageSize,
-        mut state: Box<CollectingState>,
-    ) -> Result<CacheFlushStep> {
-        while state.current_idx < state.dirty_ids.len() {
-            let page_id = state.dirty_ids[state.current_idx];
-            let key = PageCacheKey::new(page_id);
-            let (released, cache_result) = {
-                let mut cache = self.page_cache.write();
-                (cache.is_released(&key), cache.get(&key)?)
-            };
-
-            match cache_result {
-                Some(page) => {
-                    trace!(
-                        "cacheflush(page={}, page_type={:?})",
-                        page_id,
-                        page.get_contents().page_type().ok()
-                    );
-                    // See PageCache::mark_written_clean. A page without
-                    // the tag stays dirty, and the commit writes it again.
-                    if released {
-                        page.set_write_pending();
-                    } else {
-                        page.clear_wal_tag();
-                    }
-                    state.collected_pages.push(page);
-                    state.current_idx += 1;
-                }
-                None => {
-                    // Page evicted, need async read from WAL
-                    trace!("cacheflush: page {} evicted, reading from WAL", page_id);
-                    let (page, completion) =
-                        self.read_page_no_cache(page_id as i64, None, false, None)?;
-
-                    if !completion.succeeded() {
-                        return Ok(CacheFlushStep::Yield(
-                            CacheFlushState::WaitingForRead {
-                                state,
-                                page_id,
-                                page,
-                                completion: completion.clone(),
-                            },
-                            IOCompletions(completion),
-                        ));
-                    }
-
-                    // Sync read completed immediately
-                    trace!(
-                        "cacheflush(page={}, page_type={:?}) [re-read sync]",
-                        page_id,
-                        page.get_contents().page_type().ok()
-                    );
-                    state.collected_pages.push(page);
-                    state.current_idx += 1;
-                }
-            }
-            if Self::should_flush_batch(&state) {
-                self.flush_page_batch(wal, page_sz, &mut state)?;
-            }
+        // A commit can start while the WAL is prepared. It writes all the dirty
+        // pages itself, to the frames that this flush would use.
+        if self.is_committing() {
+            return Ok(CacheFlushStep::Done(Vec::new()));
         }
-        // All pages collected and written
-        Ok(CacheFlushStep::Done(state.completions))
-    }
 
-    /// Handle completion of async page read for evicted page.
-    fn cacheflush_handle_read(
-        &self,
-        wal: &Arc<dyn Wal>,
-        page_sz: PageSize,
-        mut state: Box<CollectingState>,
-        page_id: usize,
-        page: PageRef,
-        completion: Completion,
-    ) -> Result<CacheFlushStep> {
-        if !completion.succeeded() {
-            if completion.finished() {
-                let err = completion
-                    .get_error()
-                    .expect("finished unsuccessful cacheflush read must have an error");
-                return Err(err.into());
-            }
-            return Ok(CacheFlushStep::Yield(
-                CacheFlushState::WaitingForRead {
-                    state,
+        // Read the dirty set only now: a spill can clean and evict its pages
+        // while the WAL is prepared.
+        let dirty_ids: Vec<usize> = self.dirty_pages.read().iter().map(|x| x as usize).collect();
+        let mut completions = Vec::new();
+        for page_ids in dirty_ids.chunks(IOV_MAX) {
+            let mut pages = Vec::with_capacity(page_ids.len());
+            for &page_id in page_ids {
+                let key = PageCacheKey::new(page_id);
+                // A dirty page is not evictable, so it is in the cache.
+                let (released, page) = {
+                    let mut cache = self.page_cache.write();
+                    let released = cache.is_released(&key);
+                    let page = cache.get(&key)?.expect("a dirty page must be in the cache");
+                    (released, page)
+                };
+                trace!(
+                    "cacheflush(page={}, page_type={:?})",
                     page_id,
-                    page,
-                    completion: completion.clone(),
-                },
-                IOCompletions(completion),
-            ));
+                    page.get_contents().page_type().ok()
+                );
+                // See PageCache::mark_written_clean. A page without the tag
+                // stays dirty, and the commit writes it again.
+                if released {
+                    page.set_write_pending();
+                } else {
+                    page.clear_wal_tag();
+                }
+                pages.push(page);
+            }
+            self.flush_page_batch(wal, page_sz, pages, &mut completions)?;
         }
-        trace!(
-            "cacheflush(page={}, page_type={:?}) [re-read complete]",
-            page_id,
-            page.get_contents().page_type().ok()
-        );
-        state.collected_pages.push(page);
-        state.current_idx += 1;
-        if Self::should_flush_batch(&state) {
-            self.flush_page_batch(wal, page_sz, &mut state)?;
-        }
-
-        Ok(CacheFlushStep::Continue(CacheFlushState::Collecting(state)))
-    }
-
-    #[inline]
-    fn should_flush_batch(state: &CollectingState) -> bool {
-        let at_capacity = state.collected_pages.len() == IOV_MAX;
-        let at_end = state.current_idx >= state.dirty_ids.len();
-        !state.collected_pages.is_empty() && (at_capacity || at_end)
+        Ok(CacheFlushStep::Done(completions))
     }
 
     /// Writes accumulated pages to the WAL before the commit.
@@ -4632,23 +4492,23 @@ impl Pager {
         &self,
         wal: &Arc<dyn Wal>,
         page_sz: PageSize,
-        state: &mut CollectingState,
+        pages: Vec<PageRef>,
+        completions: &mut Vec<Completion>,
     ) -> Result<()> {
-        let pages = std::mem::take(&mut state.collected_pages);
         // A savepoint rollback can remove the new frames.
         for page in &pages {
             self.subjournal_page_if_required(page)?;
         }
         match self.write_frames_before_commit(wal, pages, page_sz) {
             Ok(completion) => {
-                state.completions.push(completion);
+                completions.push(completion);
                 Ok(())
             }
             Err(e) => {
                 // Wait for the earlier batches instead of aborting them: an
                 // abort does not stop a write that started, and each batch
                 // is a group whose children may still run.
-                self.io.drain_completions(&state.completions)?;
+                self.io.drain_completions(completions)?;
                 Err(e)
             }
         }
@@ -5069,11 +4929,11 @@ impl Pager {
                         let header_page = return_if_io!(self.read_header_page());
                         self.record_dirty_page(&header_page)?;
                     }
-                    self.commit_info.write().state = CommitState::ScanAndIssueReads {
+                    self.commit_info.write().state = CommitState::CollectDirtyPages {
                         db_size: db_size.get(),
                     };
                 }
-                CommitState::ScanAndIssueReads { db_size } => {
+                CommitState::CollectDirtyPages { db_size } => {
                     let mut commit_info = self.commit_info.write();
                     let dirty_pages = self.dirty_pages.read();
 
@@ -5089,60 +4949,15 @@ impl Pager {
                     }
                     commit_info.start_batch(dirty_pages.len() as usize);
                     let mut cache = self.page_cache.write();
-
                     let next_page_id = commit_info.next_page_id;
                     for page_id in dirty_pages.range(next_page_id..).take(IOV_MAX) {
                         commit_info.next_page_id = page_id + 1;
-                        let page_key = PageCacheKey::new(page_id as usize);
-                        let source = match cache.get(&page_key)? {
-                            // A page that is not loaded was evicted before, and a
-                            // different statement reads it now.
-                            Some(page) if page.is_loaded() => PageSource::Cached(page),
-                            _ => {
-                                let group = commit_info
-                                    .group
-                                    .as_mut()
-                                    .expect("start_batch() created the group");
-                                let (page, _completion) = self.read_page_no_cache(
-                                    page_id as i64,
-                                    None,
-                                    false,
-                                    Some(group),
-                                )?;
-                                PageSource::Evicted(page)
-                            }
-                        };
-                        commit_info.page_sources.push(source);
+                        // A dirty page is not evictable, so it is in the cache.
+                        let page = cache
+                            .get(&PageCacheKey::new(page_id as usize))?
+                            .expect("a dirty page must be in the cache");
+                        commit_info.batch_pages.push(page);
                     }
-                    drop(cache);
-                    drop(dirty_pages);
-                    let issued_reads = !commit_info
-                        .group
-                        .as_ref()
-                        .expect("start_batch() created the group")
-                        .is_empty();
-                    if issued_reads {
-                        // WaitBatchedReads also catches a read that failed
-                        // before we got here: the group keeps its error.
-                        commit_info.state = CommitState::WaitBatchedReads { db_size };
-                        continue;
-                    }
-                    commit_info.state = CommitState::RewriteStaleChecksums { db_size };
-                }
-                CommitState::WaitBatchedReads { db_size } => {
-                    let reads = self.commit_completion();
-                    if !reads.finished() {
-                        io_yield_one!(reads);
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if !reads.succeeded() {
-                        return Err(LimboError::CompletionError(reads.get_error().unwrap_or(
-                            CompletionError::IOError(std::io::ErrorKind::Other, "read"),
-                        ))
-                        .into());
-                    }
-                    // All reads complete and successful, proceed to frame preparation
-                    commit_info.completion_group = None;
                     commit_info.state = CommitState::RewriteStaleChecksums { db_size };
                 }
                 CommitState::RewriteStaleChecksums { db_size } => {
@@ -5151,14 +4966,11 @@ impl Pager {
                 }
                 CommitState::PrepareFrames { db_size } => {
                     let mut commit_info = self.commit_info.write();
-                    let mut pages = Vec::with_capacity(commit_info.page_sources.len());
-                    for source in &commit_info.page_sources {
-                        let (PageSource::Cached(page) | PageSource::Evicted(page)) = source;
+                    let mut pages = Vec::with_capacity(commit_info.batch_pages.len());
+                    for page in &commit_info.batch_pages {
                         // Defensive check: prepare_frames will read page contents,
                         // which panics if the buffer is not loaded. If we got here
-                        // with an unloaded page (e.g. an evicted dirty page whose
-                        // backing WAL frame was truncated by a savepoint rollback),
-                        // surface an internal error instead of panicking.
+                        // with an unloaded page, surface an internal error instead of panicking.
                         if !page.is_loaded() {
                             return Err(LimboError::InternalError(format!(
                                 "dirty page {} has no buffer loaded at commit time",
@@ -5189,14 +5001,7 @@ impl Pager {
                     drop(pages);
                     tracing::debug!("commit batch: offset={}", prepared.offset);
 
-                    // The frames have a copy of each page. An evicted page is not
-                    // in the cache, so the commit needs only its number now.
-                    let sources = commit_info.page_sources.drain(..);
-                    for (source, (_, page)) in sources.zip(&mut prepared.pages) {
-                        if matches!(source, PageSource::Evicted(_)) {
-                            *page = None;
-                        }
-                    }
+                    commit_info.batch_pages.clear();
 
                     let mut batch = WriteBatch::new(wal.wal_file()?);
                     batch.writev(prepared.offset, &prepared.bufs);
@@ -5233,7 +5038,7 @@ impl Pager {
                     commit_info.state = if commit_info.is_last_batch(&self.dirty_pages.read()) {
                         CommitState::WaitSync
                     } else {
-                        CommitState::ScanAndIssueReads { db_size }
+                        CommitState::CollectDirtyPages { db_size }
                     };
                 }
                 // To protect against partial writes, we MUST ensure that all write Completions
@@ -5338,9 +5143,8 @@ impl Pager {
         )
     }
 
-    /// The completion for the reads or writes of the current commit step.
-    /// Builds the step's group on first use and hands out the same
-    /// completion after that.
+    /// The completion for the WAL writes of the commit. Builds the group on
+    /// first use and hands out the same completion after that.
     fn commit_completion(&self) -> Completion {
         let mut commit_info = self.commit_info.write();
         if let Some(c) = &commit_info.completion_group {
@@ -7218,10 +7022,10 @@ mod tests {
     use crate::util::IOExt;
 
     use super::{
-        default_page1, payload_overflow_threshold_max, payload_overflow_threshold_min,
-        CacheFlushState, Page, PageInner, PageRef, PageType, Pager, SharedPagerState,
+        default_page1, payload_overflow_threshold_max, payload_overflow_threshold_min, Page,
+        PageInner, PageRef, PageType, Pager, SharedPagerState,
     };
-    use crate::{Buffer, Completion, CompletionError, LimboError};
+    use crate::{Buffer, Completion};
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
@@ -7460,34 +7264,6 @@ mod tests {
             pager.page_cache.read().len() > CAP,
             "page must have been admitted over capacity"
         );
-    }
-
-    /// Verifies that cacheflush returns a codec error when rereading an evicted page fails,
-    /// and resets its state so a later flush can retry.
-    #[test]
-    fn cacheflush_propagates_failed_page_codec_reread() {
-        let pager = pager_with_cache_capacity(5, 2);
-        let page = Arc::new(Page::new(2));
-        page.set_loaded();
-        let completion =
-            Completion::new_read(Arc::new(Buffer::new_temporary(4096)), Box::new(|_| None));
-        completion.error(CompletionError::PageCodecError { page_idx: 2 });
-        *pager.cacheflush_state.write() = CacheFlushState::WaitingForRead {
-            state: Box::default(),
-            page_id: 2,
-            page,
-            completion,
-        };
-
-        let err = pager.cacheflush().unwrap_err();
-        assert!(matches!(
-            *err,
-            LimboError::CompletionError(CompletionError::PageCodecError { page_idx: 2 })
-        ));
-        assert!(matches!(
-            *pager.cacheflush_state.read(),
-            CacheFlushState::Init
-        ));
     }
 
     #[test]
