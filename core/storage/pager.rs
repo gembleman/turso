@@ -1257,7 +1257,8 @@ impl Page {
     fn remember_written_content(&self) {
         #[cfg(debug_assertions)]
         {
-            self.get().written_hash = Some(self.content_hash());
+            let has_content = self.get().buffer().is_some();
+            self.get().written_hash = has_content.then(|| self.content_hash());
         }
     }
 
