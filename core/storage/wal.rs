@@ -18,7 +18,10 @@ use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Orderin
 use crate::sync::RwLock;
 use bitflags::bitflags;
 use std::fmt::{Debug, Formatter};
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, Weak},
+};
 
 use super::buffer_pool::BufferPool;
 use super::pager::{PageRef, Pager};
@@ -5387,6 +5390,12 @@ impl Wal for WalFile {
             // are not in the file yet. On write failure `res` is `Err`, so we
             // publish nothing.
             let coordination = self.coordination.clone();
+            // Weak, because the completion can outlive the write, and a page
+            // that something else holds does not become clean.
+            let run_pages: Vec<(usize, Weak<crate::storage::pager::Page>)> = run_pages
+                .iter()
+                .map(|page| (page.get().id(), Arc::downgrade(page)))
+                .collect();
             let on_complete = move |res: Result<i32, CompletionError>| {
                 let Ok(bytes_written) = res else {
                     return;
@@ -5396,12 +5405,16 @@ impl Wal for WalFile {
                     "pwritev wrote unexpected number of bytes",
                     { "bytes_written": bytes_written, "expected": total_len }
                 );
-                for (page, frame_id) in run_pages.iter().zip(run_first..) {
-                    page.set_wal_tag(frame_id, epoch);
+                for ((page_id, page), frame_id) in run_pages.iter().zip(run_first..) {
+                    // A page that changed during the write gets no tag, so the
+                    // commit writes it again.
+                    if let Some(page) = page.upgrade() {
+                        page.try_set_wal_tag(frame_id, epoch);
+                    }
                     // The frame cache already maps an overwritten page to its
                     // frame.
                     if frame_id > local_max_frame {
-                        coordination.cache_frame(page.get().id() as u64, frame_id);
+                        coordination.cache_frame(*page_id as u64, frame_id);
                     }
                 }
             };
