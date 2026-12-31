@@ -9,8 +9,8 @@ use crate::harness::{database_opts, InProcessServer, Remote, Replica};
 
 /// A checkpoint by the app stops at the last WAL frame the sync engine knows is synced, so the
 /// unpushed local row stays in the WAL and the next pull can roll it back and reapply it.
-/// PASSIVE reports a partial checkpoint. FULL, RESTART and TRUNCATE report busy, as they do when a
-/// reader blocks them.
+/// PASSIVE reports a partial checkpoint. FULL, RESTART and TRUNCATE report busy with the same frame
+/// counts, as SQLite does when a reader blocks them.
 #[test]
 fn app_checkpoint_keeps_unpushed_frames_in_wal() -> Result<()> {
     let remote = Remote::new_wal(&["CREATE TABLE t(x TEXT)", "INSERT INTO t VALUES ('first')"])?;
@@ -29,7 +29,7 @@ fn app_checkpoint_keeps_unpushed_frames_in_wal() -> Result<()> {
     for mode in ["FULL", "RESTART", "TRUNCATE"] {
         assert_eq!(
             app_checkpoint(&conn, mode)?,
-            [Some(1), None, None],
+            [Some(1), log, Some(0)],
             "{mode}"
         );
     }

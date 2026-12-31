@@ -73,12 +73,15 @@ fn failed_checkpoint_read_does_not_leave_stale_pages_for_next_checkpoint() -> an
     );
 
     io.fail_next_read(&format!("{db_path}-wal"));
-    let busy = wal_checkpoint(&checkpointer, "TRUNCATE")?;
+    let failed = wal_checkpoint(&checkpointer, "TRUNCATE");
     assert!(
         !io.read_failure_pending(),
         "the injected WAL read failure did not happen"
     );
-    assert_eq!(busy, 1, "the checkpoint must fail when a WAL read fails");
+    assert!(
+        failed.is_err(),
+        "as in SQLite, only a busy checkpoint returns a row: {failed:?}"
+    );
 
     // Another connection writes a newer version of the page of a and copies
     // it into the database file.
