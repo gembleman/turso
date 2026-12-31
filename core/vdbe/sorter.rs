@@ -1833,8 +1833,7 @@ mod tests {
 
         // The record headers, key columns and pointers alone must fit the budget. With
         // payload-only accounting the 64 KiB budget admits thousands of 12 byte payloads.
-        let overhead =
-            ArenaSortableRecord::payload_offset(1) + size_of::<ArenaSortableRecord>();
+        let overhead = ArenaSortableRecord::payload_offset(1) + size_of::<ArenaSortableRecord>();
         assert!(
             max_records_in_memory * overhead <= max_buffer_size,
             "{max_records_in_memory} records in memory exceed the {max_buffer_size} byte budget"
