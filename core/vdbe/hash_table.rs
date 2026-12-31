@@ -541,7 +541,10 @@ fn entry_sizes<V: AsValueRef>(keys: &[V], payload: &[V]) -> (usize, usize) {
             encoded_size += value_encoded_size(value.as_value_ref());
         }
     }
-    (encoded_size, std::mem::size_of::<HashEntry>() + encoded_size)
+    (
+        encoded_size,
+        std::mem::size_of::<HashEntry>() + encoded_size,
+    )
 }
 
 #[inline(always)]
@@ -758,14 +761,7 @@ impl DistinctValueSet {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<HashEntry>()),
             )
-            .saturating_add(
-                self.entries
-                    .iter()
-                    .map(|entry| {
-                        entry.values.len()
-                    })
-                    .sum(),
-            )
+            .saturating_add(self.entries.iter().map(|entry| entry.values.len()).sum())
     }
 
     /// Return the lookup memory needed after one more value is added.
@@ -811,9 +807,7 @@ impl DistinctValueSet {
                 return None;
             }
             let entry = &self.entries[entry_idx as usize];
-            if entry.hash == hash
-                && owned_distinct_keys_equal(entry, key, collations)
-            {
+            if entry.hash == hash && owned_distinct_keys_equal(entry, key, collations) {
                 return Some(entry_idx as usize);
             }
             slot = (slot + 1) & mask;
@@ -2578,10 +2572,7 @@ impl HashTable {
         key_refs: &[ValueRef],
         metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<bool> {
-        turso_assert!(
-            key_refs.len() == 1,
-            "COUNT(DISTINCT) has one key"
-        );
+        turso_assert!(key_refs.len() == 1, "COUNT(DISTINCT) has one key");
         if self.aggregate_distinct.is_none() {
             self.aggregate_distinct = Some(AggregateDistinctState::new(self.initial_buckets)?);
         }
@@ -5843,10 +5834,7 @@ mod hashtests {
                 let key = vec![Value::build_text(format!("value {value}"))];
                 let key_refs = [key[0].as_ref()];
                 loop {
-                    match hash_table
-                        .insert_count_distinct(&key_refs, None)
-                        .unwrap()
-                    {
+                    match hash_table.insert_count_distinct(&key_refs, None).unwrap() {
                         IOResult::Done(send_now) => {
                             sent_to_aggregate += u64::from(send_now);
                             break;
@@ -5895,10 +5883,7 @@ mod hashtests {
             let key = vec![value];
             let key_refs = [key[0].as_ref()];
             loop {
-                match hash_table
-                    .insert_count_distinct(&key_refs, None)
-                    .unwrap()
-                {
+                match hash_table.insert_count_distinct(&key_refs, None).unwrap() {
                     IOResult::Done(send_now) => {
                         assert!(!send_now, "COUNT values are added in one final step");
                         break;
@@ -5982,9 +5967,8 @@ mod hashtests {
         for value in (0..100_000).chain(0..100_000) {
             let key = [Value::from_i64(value)];
             let key_refs = [key[0].as_ref()];
-            let IOResult::Done(send_now) = hash_table
-                .insert_count_distinct(&key_refs, None)
-                .unwrap()
+            let IOResult::Done(send_now) =
+                hash_table.insert_count_distinct(&key_refs, None).unwrap()
             else {
                 panic!("integer bitmap must not perform I/O");
             };
@@ -6043,10 +6027,7 @@ mod hashtests {
             let key = [value];
             let key_refs = [key[0].as_ref()];
             loop {
-                match hash_table
-                    .insert_count_distinct(&key_refs, None)
-                    .unwrap()
-                {
+                match hash_table.insert_count_distinct(&key_refs, None).unwrap() {
                     IOResult::Done(send_now) => {
                         assert!(!send_now);
                         break;
@@ -6096,10 +6077,7 @@ mod hashtests {
             let key = vec![Value::build_text(format!("value {value}"))];
             let key_refs = [key[0].as_ref()];
             loop {
-                match hash_table
-                    .insert_count_distinct(&key_refs, None)
-                    .unwrap()
-                {
+                match hash_table.insert_count_distinct(&key_refs, None).unwrap() {
                     IOResult::Done(send_now) => {
                         count += usize::from(send_now);
                         break;
@@ -6150,10 +6128,7 @@ mod hashtests {
             let key = [Value::from_i64(value)];
             let key_refs = [key[0].as_ref()];
             loop {
-                match hash_table
-                    .insert_count_distinct(&key_refs, None)
-                    .unwrap()
-                {
+                match hash_table.insert_count_distinct(&key_refs, None).unwrap() {
                     IOResult::Done(send_now) => {
                         assert!(!send_now);
                         break;
@@ -6208,10 +6183,7 @@ mod hashtests {
                 let key = vec![key_value.try_clone().unwrap()];
                 let key_refs = vec![key[0].as_ref()];
                 loop {
-                    match hash_table
-                        .insert_count_distinct(&key_refs, None)
-                        .unwrap()
-                    {
+                    match hash_table.insert_count_distinct(&key_refs, None).unwrap() {
                         IOResult::Done(send_now) => {
                             count += usize::from(send_now);
                             break;
