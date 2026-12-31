@@ -631,14 +631,28 @@ fn cacheflush_at_each_wait_of_a_commit_keeps_the_transaction_complete() {
     });
 }
 
-/// Commits transactions of 2,200 changed pages. A commit writes them to the WAL
-/// in three batches, and it reads the pages again that are not in the cache.
-/// Calls `action` at the first wait of the first commit, at the second wait of the
-/// second commit, and so on, until a commit has no such wait. Each transaction
-/// must be complete for a second connection.
+/// Runs [commit_with_cache_size] with two cache sizes. A commit waits one time for
+/// each batch of pages that it writes to the WAL, and one time after the writes.
 fn commit_with_action_at_each_wait(
     path: &str,
     action: impl Fn(&Arc<turso_core::Connection>, &dyn IO) -> Option<turso_core::Statement>,
+) {
+    // This cache holds all changed pages: the commit writes three batches.
+    commit_with_cache_size(&format!("all_cached_{path}"), 2500, 4, &action);
+    // This cache writes pages to the WAL before the commit. These pages are clean,
+    // and the commit does not write them again: it writes two batches.
+    commit_with_cache_size(&format!("after_spill_{path}"), 1500, 3, &action);
+}
+
+/// Commits transactions of 2,200 changed pages. Calls `action` at the first wait
+/// of the first commit, at the second wait of the second commit, and so on, until
+/// a commit has no such wait. That commit must wait at least `min_waits` times.
+/// Each transaction must be complete for a second connection.
+fn commit_with_cache_size(
+    path: &str,
+    cache_size: usize,
+    min_waits: usize,
+    action: &impl Fn(&Arc<turso_core::Connection>, &dyn IO) -> Option<turso_core::Statement>,
 ) {
     #[allow(clippy::arc_with_non_send_sync)]
     let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
@@ -652,7 +666,8 @@ fn commit_with_action_at_each_wait(
         conn
     };
     let conn = connect();
-    run_to_end(&conn, io.as_ref(), "PRAGMA cache_size = 1500");
+    let pragma = format!("PRAGMA cache_size = {cache_size}");
+    run_to_end(&conn, io.as_ref(), &pragma);
     // Each row uses one page.
     for (table, rows) in [("t", 2200), ("small", 300)] {
         let create = format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, n, x)");
@@ -690,7 +705,10 @@ fn commit_with_action_at_each_wait(
         let (rows, _) = run_to_end(&other, io.as_ref(), &changed);
         assert_eq!(rows, vec![turso_core::Value::from_i64(2200)], "wait {wait}");
         if waits < wait {
-            assert!(waits >= 6, "the commit must read and write three batches");
+            assert!(
+                waits >= min_waits,
+                "cache_size {cache_size}: the commit waited {waits} times, not {min_waits}"
+            );
             break;
         }
     }
