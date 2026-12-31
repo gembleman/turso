@@ -1,5 +1,6 @@
 @database :memory:
 
+# The queries write +a.id so that no rowid seek competes with a scan of a.
 setup hash_join_order_by {
     CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER);
     INSERT INTO a VALUES (1, 10), (2, 20), (3, 30);
@@ -12,7 +13,7 @@ setup hash_join_order_by {
 test hash-join-order-by-build-table-ascending {
     SELECT a.id
     FROM a JOIN b ON b.k = a.k
-    WHERE a.id > 0
+    WHERE +a.id > 0
     ORDER BY a.id;
 }
 expect {
@@ -25,7 +26,7 @@ expect {
 test hash-join-order-by-build-table-descending-page {
     SELECT a.id
     FROM a JOIN b ON b.k = a.k
-    WHERE a.id > 0
+    WHERE +a.id > 0
     ORDER BY a.id DESC
     LIMIT 1 OFFSET 1;
 }
@@ -37,7 +38,7 @@ expect {
 test hash-join-window-order-by-build-table {
     SELECT a.id, row_number() OVER (ORDER BY a.id)
     FROM a JOIN b ON b.k = a.k
-    WHERE a.id > 0;
+    WHERE +a.id > 0;
 }
 expect {
     1|1
@@ -51,7 +52,7 @@ test hash-join-order-by-build-table-uses-sorter {
     EXPLAIN QUERY PLAN
     SELECT a.id
     FROM a JOIN b ON b.k = a.k
-    WHERE a.id > 0
+    WHERE +a.id > 0
     ORDER BY a.id;
 }
 expect pattern {
@@ -79,7 +80,7 @@ test hash-join-keeps-outer-table-order-elision {
     ORDER BY c.id;
 }
 expect {
-    1|0|0|SCAN c
+    1|0|0|SEARCH c USING INTEGER PRIMARY KEY (rowid>?)
     2|0|0|HASH JOIN b
     3|0|0|SCAN a
 }

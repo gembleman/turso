@@ -96,3 +96,66 @@ test index-on-non-leading-key-column-and-other-column {
 expect {
     1|0|0|SEARCH t USING INDEX t_d_x (d=? AND x=?)
 }
+
+# A repeated seek that reads many rows of a one-column index must not look
+# cheaper than a repeated seek of one row in the composite primary key.
+setup game_tags_like {
+    CREATE TABLE expected (game_id INTEGER NOT NULL, raw_name TEXT NOT NULL);
+    CREATE TABLE tag_names (raw_name TEXT PRIMARY KEY, tag_id TEXT);
+    CREATE TABLE game_tags (
+        game_id INTEGER NOT NULL, tag_id TEXT NOT NULL, sources INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (game_id, tag_id)
+    );
+    CREATE INDEX idx_game_tags_tag_id ON game_tags (tag_id);
+}
+
+@setup game_tags_like
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test composite-primary-key-beats-one-column-index-in-repeated-probe {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM expected AS e
+    LEFT JOIN tag_names AS n ON n.raw_name = e.raw_name
+    LEFT JOIN game_tags AS gt ON gt.game_id = e.game_id AND gt.tag_id = n.tag_id
+    WHERE gt.sources IS NULL OR gt.sources & 2 = 0;
+}
+expect pattern {
+    SEARCH gt USING INDEX sqlite_autoindex_game_tags_1 \(game_id=\? AND tag_id=\?\)
+}
+
+@setup game_tags_like
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test composite-primary-key-beats-one-column-index-in-repeated-probe-with-stats {
+    ANALYZE;
+    INSERT INTO sqlite_stat1 VALUES
+        ('game_tags', 'sqlite_autoindex_game_tags_1', '1000000 20 1'),
+        ('game_tags', 'idx_game_tags_tag_id', '1000000 20');
+    ANALYZE expected;
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM expected AS e
+    CROSS JOIN game_tags AS gt
+    WHERE gt.game_id = e.game_id AND gt.tag_id = e.raw_name AND gt.sources = 0;
+}
+expect pattern {
+    SEARCH gt USING INDEX sqlite_autoindex_game_tags_1 \(game_id=\? AND tag_id=\?\)
+}
+
+# The same choice for the query of upstream issue 14150: ANALYZE says that the
+# one-column index has 20 rows for each key and the two-column index has 1.
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test two-column-index-beats-one-column-index-after-analyze {
+    CREATE TABLE o (k, m);
+    CREATE TABLE t (a, b, v);
+    CREATE INDEX t_a ON t (a);
+    CREATE INDEX t_ab ON t (a, b);
+    ANALYZE;
+    INSERT INTO sqlite_stat1 VALUES
+        ('o', NULL, '100000'),
+        ('t', 't_a', '100000 20'),
+        ('t', 't_ab', '100000 20 1');
+    CREATE TABLE other (x);
+    ANALYZE other;
+    EXPLAIN QUERY PLAN SELECT sum(t.v) FROM o CROSS JOIN t WHERE t.a = o.k AND t.b = o.m;
+}
+expect pattern {
+    SEARCH t USING INDEX t_ab \(a=\? AND b=\?\)
+}

@@ -233,6 +233,15 @@ pub(super) fn estimate_btree_depth(row_count: f64, rows_per_page: f64) -> f64 {
 /// returned per seek. A range scan does ONE seek followed by sequential leaf
 /// page reads, not one seek per row.
 ///
+/// The descent of the first seek reads `tree_depth` pages, and the last of them
+/// is the first leaf page that has rows of the seek. A later seek reads the root
+/// from the cache and the other `tree_depth - 1` pages again. The leaf pages
+/// after the first one are extra, and later seeks find them in the cache.
+///
+/// A full index scan is a seek that returns every row, so it has the same
+/// formula. Thus the cost never falls when the rows or the seeks grow, and a
+/// seek of one row never costs more than a seek of several rows.
+///
 /// # Arguments
 /// * `base_row_count` - Total rows in the table (for estimating tree depth and page counts)
 /// * `tree_depth` - Number of B-tree pages read by the first search
@@ -248,50 +257,16 @@ pub(super) fn estimate_index_cost(
     rows_per_seek: f64,
     params: &CostModelParams,
 ) -> Cost {
-    // Detect full index scan: when rows_per_seek equals base_row_count, we're scanning
-    // the entire index, not seeking to specific positions.
-    let is_full_scan = (rows_per_seek - base_row_count).abs() < 1.0;
-
-    let seek_cost = if is_full_scan {
-        // Full scan: one seek to start, then sequential reads.
-        // When re-scanned (nested loop inner), first scan is cold, rest are cached.
-        if input_cardinality <= 1.0 {
-            tree_depth
-        } else {
-            tree_depth + (input_cardinality - 1.0) * tree_depth * params.cache_reuse_factor
-        }
-    } else if input_cardinality <= 1.0 {
-        input_cardinality * tree_depth
+    let extra_leaf_pages = (rows_per_seek / index_info.rows_per_leaf_page).max(1.0) - 1.0;
+    let (seek_cost, leaf_scan_cost) = if input_cardinality <= 1.0 {
+        (input_cardinality * tree_depth, extra_leaf_pages)
     } else {
-        let cached_root_page_cost = params.cache_reuse_factor;
-        let leaf_page_costed_below = if rows_per_seek > 1.0 { 1.0 } else { 0.0 };
-        let repeated_tree_search_cost = (tree_depth - 1.0 + cached_root_page_cost
-            - leaf_page_costed_below)
-            .max(cached_root_page_cost);
-        tree_depth + (input_cardinality - 1.0) * repeated_tree_search_cost
-    };
-
-    let index_leaf_pages_count = (rows_per_seek / index_info.rows_per_leaf_page).max(1.0);
-    let leaf_scan_cost = if is_full_scan {
-        // Full scan of all leaf pages. Repeated scans benefit from caching.
-        if input_cardinality <= 1.0 {
-            index_leaf_pages_count
-        } else {
-            index_leaf_pages_count
-                + (input_cardinality - 1.0) * index_leaf_pages_count * params.cache_reuse_factor
-        }
-    } else if rows_per_seek <= 1.0 {
-        // Point lookup: the leaf page is the last page of the B-tree traversal,
-        // already counted in seek_cost.
-        0.0
-    } else if input_cardinality <= 1.0 {
-        index_leaf_pages_count
-    } else {
-        // Range scan in a nested-loop join: after the first iteration the inner
-        // table's pages are largely in the buffer pool.  Apply the same caching
-        // discount as full scans.
-        index_leaf_pages_count
-            + (input_cardinality - 1.0) * index_leaf_pages_count * params.cache_reuse_factor
+        let later_seeks = input_cardinality - 1.0;
+        let later_descent_cost = tree_depth - 1.0 + params.cache_reuse_factor;
+        (
+            tree_depth + later_seeks * later_descent_cost,
+            extra_leaf_pages * (1.0 + later_seeks * params.cache_reuse_factor),
+        )
     };
 
     // For non-covering indexes, we need to fetch from the table for each row.
@@ -869,23 +844,110 @@ mod tests {
     }
 
     #[test]
-    fn repeated_range_seeks_reuse_cached_root_and_leaf_pages() {
+    fn repeated_range_seeks_reuse_cached_root_and_extra_leaf_pages() {
         let cost = estimate_index_cost(
             100_000.0,
             4.0,
             covering_index(),
             10.0,
-            100.0,
+            300.0,
             &DEFAULT_PARAMS,
         );
-        let repeated_tree_search_cost = 2.0 + DEFAULT_PARAMS.cache_reuse_factor;
+        let repeated_tree_search_cost = 3.0 + DEFAULT_PARAMS.cache_reuse_factor;
         let expected_tree_search_cost = 4.0 + 9.0 * repeated_tree_search_cost;
-        let expected_leaf_cost = 1.0 + 9.0 * DEFAULT_PARAMS.cache_reuse_factor;
+        // The descent reads the first of the three leaf pages.
+        let expected_leaf_cost = 2.0 * (1.0 + 9.0 * DEFAULT_PARAMS.cache_reuse_factor);
         let expected_cpu_cost =
-            10.0 * DEFAULT_PARAMS.cpu_cost_per_seek + 1_000.0 * DEFAULT_PARAMS.cpu_cost_per_row;
+            10.0 * DEFAULT_PARAMS.cpu_cost_per_seek + 3_000.0 * DEFAULT_PARAMS.cpu_cost_per_row;
         let expected = expected_tree_search_cost + expected_leaf_cost + expected_cpu_cost
             - DEFAULT_PARAMS.index_bonus;
-        assert!((cost.0 - expected).abs() < f64::EPSILON);
+        assert!((cost.0 - expected).abs() < 1e-9);
+    }
+
+    /// Calls `check` for tables of each tree depth, with covering and
+    /// non-covering indexes of different widths.
+    fn for_each_index_shape(mut check: impl FnMut(f64, f64, IndexInfo)) {
+        for base_row_count in [1.0, 2.0, 40.0, 60.0, 2_000.0, 100_000.0, 10_000_000.0] {
+            let tree_depth =
+                estimate_btree_depth(base_row_count, DEFAULT_PARAMS.rows_per_table_page);
+            for covering in [false, true] {
+                for rows_per_leaf_page in [50.0, 100.0, 250.0] {
+                    let index_info = IndexInfo {
+                        covering,
+                        rows_per_leaf_page,
+                        ..covering_index()
+                    };
+                    check(base_row_count, tree_depth, index_info);
+                }
+            }
+        }
+    }
+
+    const LOOP_COUNTS: [f64; 9] = [0.0, 0.5, 1.0, 1.5, 2.0, 10.0, 1_000.0, 122_649.0, 1e7];
+    const ROWS_PER_SEEK: [f64; 12] = [
+        1.0, 1.001, 2.0, 10.0, 49.0, 59.0, 60.0, 101.0, 2_000.0, 99_999.0, 100_000.0, 1e7,
+    ];
+
+    #[test]
+    fn index_cost_never_falls_when_rows_or_seeks_grow() {
+        for_each_index_shape(|base_row_count, tree_depth, index_info| {
+            let cost = |loops, rows| {
+                estimate_index_cost(
+                    base_row_count,
+                    tree_depth,
+                    index_info,
+                    loops,
+                    rows,
+                    &DEFAULT_PARAMS,
+                )
+            };
+            for loops in LOOP_COUNTS {
+                for rows in ROWS_PER_SEEK.windows(2) {
+                    assert!(
+                        cost(loops, rows[0]) <= cost(loops, rows[1]),
+                        "base={base_row_count} {index_info:?} loops={loops} rows={rows:?}"
+                    );
+                }
+            }
+            for rows in ROWS_PER_SEEK {
+                for loops in LOOP_COUNTS.windows(2) {
+                    assert!(
+                        cost(loops[0], rows) <= cost(loops[1], rows),
+                        "base={base_row_count} {index_info:?} rows={rows} loops={loops:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn unique_point_seek_is_not_dearer_than_range_seek() {
+        for_each_index_shape(|base_row_count, tree_depth, range_index| {
+            // A unique key has more columns, so fewer of its entries fit on a page.
+            let unique_index = IndexInfo {
+                unique: true,
+                rows_per_leaf_page: range_index.rows_per_leaf_page / 2.0,
+                ..range_index
+            };
+            for loops in LOOP_COUNTS {
+                let cost = |index_info, rows| {
+                    estimate_index_cost(
+                        base_row_count,
+                        tree_depth,
+                        index_info,
+                        loops,
+                        rows,
+                        &DEFAULT_PARAMS,
+                    )
+                };
+                for rows in ROWS_PER_SEEK {
+                    assert!(
+                        cost(unique_index, 1.0) <= cost(range_index, rows),
+                        "base={base_row_count} {range_index:?} loops={loops} rows={rows}"
+                    );
+                }
+            }
+        });
     }
 
     #[test]
