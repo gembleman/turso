@@ -378,10 +378,16 @@ fn encode_buffer(
     Ok(encoded)
 }
 
+/// Puts the checksum into a copy of the page: `buffer` can be the buffer of a
+/// cached page, which must change only through `Pager::add_dirty`.
 fn checksum_buffer(page_idx: usize, buffer: Arc<Buffer>, ctx: &ChecksumContext) -> Arc<Buffer> {
-    ctx.add_checksum_to_page(buffer.as_mut_slice(), page_idx)
+    let checksummed = Buffer::new_temporary(buffer.len());
+    checksummed
+        .as_mut_slice()
+        .copy_from_slice(buffer.as_slice());
+    ctx.add_checksum_to_page(checksummed.as_mut_slice(), page_idx)
         .unwrap();
-    buffer
+    Arc::new(checksummed)
 }
 
 #[cfg(test)]
@@ -832,6 +838,44 @@ mod tests {
         fn truncate(&self, _len: u64, c: Completion) -> Result<Completion> {
             c.complete(0);
             Ok(c)
+        }
+    }
+
+    /// The caller's buffer can be a page of the page cache, which must change
+    /// only through `Pager::add_dirty`.
+    #[test]
+    fn checksum_write_leaves_the_callers_buffer_unchanged() {
+        let io = MemoryIO::new();
+        let file = io
+            .open_file("checksum.db", crate::OpenFlags::Create, true)
+            .unwrap();
+        let db_file = DatabaseFile { file };
+        let io_ctx = IOContext::default();
+        let page = vec![7u8; 4096];
+        let single = Arc::new(Buffer::new(page.clone()));
+        let batched = Arc::new(Buffer::new(page.clone()));
+
+        let c = db_file
+            .write_page(1, single.clone(), &io_ctx, Completion::new_write(|_| {}))
+            .unwrap();
+        io.wait_for_completion(c).unwrap();
+        let c = db_file
+            .write_pages(
+                2,
+                4096,
+                vec![batched.clone()],
+                &io_ctx,
+                Completion::new_write(|_| {}),
+            )
+            .unwrap();
+        io.wait_for_completion(c).unwrap();
+
+        assert_eq!(single.as_slice(), page.as_slice());
+        assert_eq!(batched.as_slice(), page.as_slice());
+        for page_idx in [1, 2] {
+            let read = Completion::new_read(Arc::new(Buffer::new_temporary(4096)), |_| None);
+            let c = db_file.read_page(page_idx, &io_ctx, read).unwrap();
+            io.wait_for_completion(c).unwrap();
         }
     }
 
