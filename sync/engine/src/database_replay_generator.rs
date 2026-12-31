@@ -1461,11 +1461,11 @@ mod tests {
 
     #[test]
     fn cached_replay_queries_are_the_same_as_new_ones() {
-        let temp_file = NamedTempFile::new().unwrap();
+        let temp_file = TempDir::new().unwrap();
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(
             io.clone(),
-            temp_file.path().to_str().unwrap(),
+            temp_file.path().join("test.db").to_str().unwrap(),
             Arc::new(SqliteDialect),
         )
         .unwrap();

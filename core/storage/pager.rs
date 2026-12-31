@@ -4997,7 +4997,7 @@ impl Pager {
                     // Chain from previous batch if any
                     let prev = commit_info.prepared_frames.last();
                     let page_sz = self.get_page_size_unchecked();
-                    let mut prepared =
+                    let prepared =
                         wal.prepare_frames(&pages, page_sz, db_size_on_commit, prev)?;
                     drop(pages);
                     tracing::debug!("commit batch: offset={}", prepared.offset);

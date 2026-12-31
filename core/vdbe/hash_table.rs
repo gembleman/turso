@@ -5059,7 +5059,8 @@ impl HashTable {
                 } else {
                     &mut split.build
                 };
-                side.buffers[k].insert(entry)?;
+                let entry_size = entry.size_bytes();
+                side.buffers[k].insert(entry, entry_size)?;
                 if side.buffers[k].mem_used > flush_threshold {
                     return_if_io!(self.flush_split_buffer(
                         side,
@@ -9019,7 +9020,7 @@ mod hashtests {
         let mut ht = HashTable::new(config, Arc::new(MemoryIO::new())).unwrap();
         for (rowid, key) in rows {
             let inserted = ht
-                .insert_row(vec![Value::from_i64(key)], rowid, None)
+                .insert_row(&[Value::from_i64(key)], &[], rowid, None)
                 .unwrap();
             assert!(matches!(inserted, IOResult::Done(())));
         }
@@ -9037,7 +9038,7 @@ mod hashtests {
             let partition_idx = ht.partition_for_keys(&values).unwrap();
             if !ht.is_partition_loaded(partition_idx) {
                 let _ = ht
-                    .buffer_probe_row(values, key + PROBE_ROWID_BASE, None)
+                    .buffer_probe_row(&values, key + PROBE_ROWID_BASE, None)
                     .unwrap();
                 buffered.push(key);
             }
@@ -9515,7 +9516,9 @@ mod hashtests {
         const ENTRIES: usize = 20;
         let mut ht = make_partitioned_ht(16 * 1024, false, (0..2_000).map(|k| (k, k)));
         let entries: Vec<HashEntry> = (0..ENTRIES as i64)
-            .map(|rowid| HashEntry::new(rowid as u64, vec![Value::from_i64(rowid)], rowid))
+            .map(|rowid| {
+                entry_with_payload(rowid as u64, vec![Value::from_i64(rowid)], rowid, vec![])
+            })
             .try_collect()
             .unwrap();
         let sizes: Vec<u64> = entries
@@ -9556,7 +9559,8 @@ mod hashtests {
             draining: None,
         };
         for entry in entries {
-            side.buffers[3].insert(entry).unwrap();
+            let entry_size = entry.size_bytes();
+            side.buffers[3].insert(entry, entry_size).unwrap();
         }
         let mut writes = 0;
         while !side.buffers[3].is_empty() {
