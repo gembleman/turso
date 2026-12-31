@@ -200,6 +200,7 @@ setup without_rowid {
         (1, 1, 'p'), (1, 2, 'q'), (2, 1, 'r'), (2, 2, 's'), (3, 3, 't');
 }
 
+@skip-if mvcc "WITHOUT ROWID tables are not supported in MVCC mode"
 @setup without_rowid
 test in-in-on-a-without-rowid-primary-key {
     SELECT a, b, v FROM t WHERE a IN (3, 1, 1) AND b IN (3, 2, 2) ORDER BY a, b;
