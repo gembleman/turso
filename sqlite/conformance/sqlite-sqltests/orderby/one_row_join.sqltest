@@ -105,11 +105,12 @@ expect {
 }
 
 # dim returns two rows, so the ev rows of each dim row must be merged by a sort.
+# CROSS JOIN keeps dim as the outer table.
 @setup one_row_join
 @skip-if sqlite "query plan explanation output is different in sqlite"
 test many-row-join-order-by-inner-index-uses-sorter {
     EXPLAIN QUERY PLAN
-    SELECT ev.c FROM dim JOIN ev ON ev.a = dim.k WHERE dim.label = 'x' AND ev.b = 2 ORDER BY ev.c;
+    SELECT ev.c FROM dim CROSS JOIN ev ON ev.a = dim.k WHERE dim.label = 'x' AND ev.b = 2 ORDER BY ev.c;
 }
 expect pattern {
     (?s)SEARCH ev USING COVERING INDEX ev_abc \(a=\? AND b=\?\).*USE SORTER FOR ORDER BY
@@ -117,7 +118,7 @@ expect pattern {
 
 @setup one_row_join
 test many-row-join-order-by-inner-index {
-    SELECT ev.c FROM dim JOIN ev ON ev.a = dim.k WHERE dim.label = 'x' AND ev.b = 2 ORDER BY ev.c;
+    SELECT ev.c FROM dim CROSS JOIN ev ON ev.a = dim.k WHERE dim.label = 'x' AND ev.b = 2 ORDER BY ev.c;
 }
 expect {
 

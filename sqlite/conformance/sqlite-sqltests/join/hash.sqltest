@@ -898,6 +898,7 @@ setup hash-join-matrix-rows {
         (17, 'y', 1, NULL, 'r17'),
         (18, X'31', 1, 1, 'r18');
     -- These estimates make Turso choose a hash join while the test data stays small.
+    -- The queries write +l.id so that no rowid seek competes with the hash join.
     ANALYZE;
     DELETE FROM sqlite_stat1;
     INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES
@@ -913,7 +914,7 @@ test hash-join-result-matrix-uses-a-hash-join {
     SELECT count(*)
     FROM matrix_left AS l
     JOIN matrix_right AS r ON l.k = r.k
-    WHERE l.id <= 8 OR l.id IS NULL;
+    WHERE +l.id <= 8 OR +l.id IS NULL;
 }
 expect pattern {
     (?s)HASH JOIN matrix_right AS r.*SCAN matrix_left AS l
@@ -926,7 +927,7 @@ test hash-join-result-matrix-left-join-uses-a-hash-join {
     SELECT count(*)
     FROM matrix_left AS l
     LEFT JOIN matrix_right AS r ON l.k = r.k AND l.k2 = r.k2
-    WHERE l.id <= 8 OR l.id IS NULL;
+    WHERE +l.id <= 8 OR +l.id IS NULL;
 }
 expect pattern {
     HASH JOIN matrix_right AS r
@@ -938,7 +939,7 @@ test full-join-result-matrix-plans-a-right-side-read {
     SELECT count(*)
     FROM matrix_left AS l
     FULL OUTER JOIN matrix_right AS r ON l.k = r.k
-    WHERE l.id <= 8 OR l.id IS NULL;
+    WHERE +l.id <= 8 OR +l.id IS NULL;
 }
 expect pattern {
     RIGHT-JOIN
@@ -953,7 +954,7 @@ matrix hash-join-result-matrix {
     SELECT l.id, r.id, l.k, r.k, l.k2, r.k2, l.payload, r.payload
     FROM matrix_left AS l
     $join_type matrix_right AS r ON $join_condition
-    WHERE (l.id <= 8 OR l.id IS NULL) AND ($filter)
+    WHERE (+l.id <= 8 OR +l.id IS NULL) AND ($filter)
     ORDER BY l.id, r.id
     $limit;
 }
