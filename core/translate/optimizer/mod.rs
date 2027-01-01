@@ -1226,7 +1226,15 @@ fn optimize_correlated_select_plan(
         // The subqueries whose aggregate rewrites are skipped are known only
         // after `plan` is planned.
         let original_table_plan = find_select_plan_form(plan, resolver, cache, true, None)?;
-        let skip_aggregate_rewrites = unnest::subqueries_without_aggregate_rewrite(plan, resolver)?;
+        let skip_aggregate_rewrites = match original_table_plan.as_deref() {
+            Some(table_plan) => match tables_that_read_many_rows(table_plan) {
+                Some(tables) => {
+                    unnest::subqueries_without_aggregate_rewrite(plan, &tables, resolver)?
+                }
+                None => SmallVec::new(),
+            },
+            None => SmallVec::new(),
+        };
         let Some(rewritten) =
             unnested_select_plan_form(unplanned, resolver, &skip_aggregate_rewrites)?
         else {
@@ -1275,6 +1283,37 @@ fn keep_cheaper_select_plan_form(
     } else {
         apply_select_table_plan(plan, original_table_plan, resolver)
     }
+}
+
+/// Return the positions of the tables that can read more than one row each
+/// time `table_plan` reads them. `None` when a hash join reads a table outside
+/// the join order.
+#[inline(never)]
+fn tables_that_read_many_rows(table_plan: &TableAccessPlan) -> Option<SmallVec<[usize; 2]>> {
+    let mut many = SmallVec::new();
+    for (table_idx, access_method_idx) in table_plan
+        .join
+        .table_numbers()
+        .zip(table_plan.join.best_access_methods())
+    {
+        let reads_one_row = match &table_plan.access_methods[access_method_idx].params {
+            AccessMethodParams::HashJoin { .. } => return None,
+            AccessMethodParams::BTreeTable {
+                index,
+                build_index: false,
+                constraint_refs,
+                ..
+            } => {
+                !constraint_refs.is_empty()
+                    && cost::index_access_is_unique_point_lookup(index.as_deref(), constraint_refs)
+            }
+            _ => false,
+        };
+        if !reads_one_row {
+            many.push(table_idx);
+        }
+    }
+    Some(many)
 }
 
 /// Rewrites the correlated subqueries of `unplanned`, a copy of the query made

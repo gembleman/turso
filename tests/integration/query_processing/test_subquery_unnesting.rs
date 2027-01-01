@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::assertions::{AssertQueryPlan, PlanDetails};
-use crate::common::{limbo_exec_rows, TempDatabase};
+use crate::common::{limbo_exec_rows, sqlite_exec_rows, TempDatabase};
 use asserting::prelude::*;
 
 /// Return the rows of `EXPLAIN QUERY PLAN`.
@@ -156,6 +156,119 @@ fn cost_comparison_decides_outside_the_unique_key_case() -> anyhow::Result<()> {
         assert_that!(explain(&connection, &query))
             .named(format!("query plan of {query}"))
             .has_step_containing("scalar_subquery");
+    }
+    Ok(())
+}
+
+/// Keep the index search when each key is asked for at most once: a rowid
+/// range or a rowid lookup that drives lookups into other tables, with an inner
+/// term on a column of the search key. Group-first would read the whole inner
+/// table again for every range.
+#[test]
+fn lookups_of_a_driving_table_keep_the_subquery() -> anyhow::Result<()> {
+    let database = TempDatabase::new_with_rusqlite(
+        "CREATE TABLE editions(
+             id INTEGER PRIMARY KEY, platform INT NOT NULL, product TEXT COLLATE NOCASE NOT NULL,
+             book INT, UNIQUE(platform, product))",
+    );
+    let connection = database.connect_limbo();
+    for sql in [
+        "CREATE TABLE books(book INTEGER PRIMARY KEY, title TEXT)",
+        "CREATE TABLE shelves(platform INT NOT NULL, product TEXT COLLATE NOCASE NOT NULL,
+             shelf TEXT, PRIMARY KEY(platform, product, shelf))",
+        "INSERT INTO books VALUES (10, 'ten'), (30, 'thirty')",
+        "INSERT INTO editions VALUES (1, 1, 'A', 10), (2, 1, 'b', 20), (3, 4, 'C', NULL),
+             (4, 2, 'A', 30), (5, 4, 'd', 10), (6, 1, 'none', NULL)",
+        "INSERT INTO shelves VALUES (1, 'a', 'home'), (1, 'a', 'maniax'), (1, 'B', NULL),
+             (4, 'c', 'tora'), (2, 'A', 'home'), (4, 'd', 'joshi'), (4, 'd', 'Tora'),
+             (9, 'none', 'home')",
+    ] {
+        connection.execute(sql)?;
+    }
+
+    let lookup = |aggregate: &str| {
+        format!(
+            "(SELECT {aggregate} FROM shelves x WHERE x.platform = e.platform
+              AND x.product = e.product AND x.platform IN (1, 4))"
+        )
+    };
+    let select = format!(
+        "SELECT e.id, b.title, {}, {}",
+        lookup("max(x.shelf)"),
+        lookup("count(*)")
+    );
+    let queries = [
+        format!(
+            "{select} FROM editions e LEFT JOIN books b ON b.book = e.book
+             WHERE e.id >= 1 AND e.id < 100 ORDER BY e.id"
+        ),
+        format!(
+            "{select} FROM editions e LEFT JOIN books b ON b.book = e.book
+             WHERE e.id = 3"
+        ),
+        format!("{select} FROM editions e LEFT JOIN books b ON b.book = e.book ORDER BY e.id"),
+        format!(
+            "{select} FROM json_each('[4, 1, 4, 99]') j CROSS JOIN editions e ON e.id = j.value
+             LEFT JOIN books b ON b.book = e.book"
+        ),
+    ];
+    let sqlite = rusqlite::Connection::open(&database.path)?;
+    for query in queries {
+        assert_that!(explain(&connection, &query))
+            .named(format!("query plan of {query}"))
+            .has_step_containing("CORRELATED")
+            .has_step_containing("(platform=? AND product=?)")
+            .has_no_step_containing("scalar_subquery");
+        assert_eq!(
+            limbo_exec_rows(&connection, &query),
+            sqlite_exec_rows(&sqlite, &query),
+            "{query}"
+        );
+    }
+    Ok(())
+}
+
+/// Group-first still computes each key once when the outer query can ask for a
+/// key many times.
+#[test]
+fn repeated_outer_keys_still_use_one_grouped_table() -> anyhow::Result<()> {
+    let database = TempDatabase::new_with_rusqlite(
+        "CREATE TABLE outer_rows(id INTEGER PRIMARY KEY, k INT, book INT)",
+    );
+    let connection = database.connect_limbo();
+    for sql in [
+        "CREATE TABLE books(book INTEGER PRIMARY KEY, title TEXT)",
+        "CREATE TABLE tags(book INT, tag TEXT)",
+        "CREATE INDEX tags_book ON tags(book)",
+        "CREATE TABLE inner_rows(k INT, v INT)",
+        "CREATE INDEX inner_rows_k ON inner_rows(k)",
+        "INSERT INTO books VALUES (1, 'one'), (2, 'two')",
+        "INSERT INTO outer_rows VALUES (1, 7, 1), (2, 7, 2), (3, 8, 3), (4, NULL, NULL)",
+        "INSERT INTO tags VALUES (1, 'x'), (1, 'y'), (2, 'z')",
+        "INSERT INTO inner_rows VALUES (7, 1), (7, 2), (NULL, 3), (1, 4)",
+    ] {
+        connection.execute(sql)?;
+    }
+
+    let queries = [
+        // `k` repeats in the outer table.
+        "SELECT o.id, b.title, (SELECT max(i.v) FROM inner_rows i WHERE i.k = o.k)
+         FROM outer_rows o LEFT JOIN books b ON b.book = o.book ORDER BY o.id",
+        // The join to `tags` repeats each outer row.
+        "SELECT o.id, t.tag, (SELECT max(i.v) FROM inner_rows i WHERE i.k = o.id)
+         FROM outer_rows o LEFT JOIN tags t ON t.book = o.book ORDER BY o.id, t.tag",
+    ];
+    let sqlite = rusqlite::Connection::open(&database.path)?;
+    for query in queries {
+        assert_that!(explain(&connection, query))
+            .named(format!("query plan of {query}"))
+            .has_step_containing("scalar_subquery")
+            .has_no_step_containing("CORRELATED");
+        assert_eq!(
+            limbo_exec_rows(&connection, query),
+            sqlite_exec_rows(&sqlite, query),
+            "{query}"
+        );
     }
     Ok(())
 }

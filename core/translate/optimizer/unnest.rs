@@ -149,6 +149,7 @@ use crate::translate::{
 };
 use crate::util::exprs_are_equivalent;
 use crate::Result;
+use turso_ext::VTabKind;
 
 /// Which rewrites [rewrite_correlated_subqueries] may apply.
 #[derive(Clone, Copy)]
@@ -272,14 +273,19 @@ pub(crate) fn rewrite_correlated_subqueries(
 /// - `plan` runs one time. Group-first builds its grouped table one time for
 ///   the statement, but the correlated form searches again on each run.
 /// - The plan of the subquery reads one table with an `=` search on the rowid
-///   or on an index, and the search uses every inner `WHERE` term. The search
-///   key contains outer columns, so each call reads only the inner rows that
-///   it returns.
-/// - The outer query reads one B-tree table, and those outer columns hold a
-///   unique key of it in the collation of the search. No two calls then search
+///   or on an index. The search key contains outer columns, so each call reads
+///   only the inner rows of one key. An inner `WHERE` term that the search does
+///   not use reads only columns of that key, so group-first cannot use the term
+///   to read fewer rows of a key that the outer query asks for.
+/// - The number of calls has a limit that does not come from repeated keys.
+///   Either every table of the outer query reads at most one row for each row
+///   of the tables before it, or all tables but one do. That one table is a
+///   table-valued function, whose rows are a list that the statement passes
+///   (such as `json_each(?1)`), or those outer columns hold a unique key of it
+///   in the collation of the search. With a unique key, no two calls search
 ///   for the same key, so all calls together read each inner row at most one
-///   time. Group-first reads every inner row that passes the inner `WHERE`
-///   terms, so it reads at least the same rows.
+///   time. With a list, the work grows with the length of the list, while
+///   group-first reads the whole inner table for each run of the statement.
 ///
 /// The correlated form can still cost more, because each call has a fixed
 /// cost. For 100,000 outer rows and a 100-row inner table, it ran 1.3 times as
@@ -292,24 +298,36 @@ pub(crate) fn rewrite_correlated_subqueries(
 #[inline(never)]
 pub(super) fn subqueries_without_aggregate_rewrite(
     plan: &SelectPlan,
+    tables_that_read_many_rows: &[usize],
     resolver: &Resolver<'_>,
 ) -> Result<SmallVec<[TableInternalId; 2]>> {
     let mut found = SmallVec::new();
-    let Some(outer_table) = only_outer_table_of_one_run(plan) else {
+    if !runs_one_time(plan) {
         return Ok(found);
+    }
+    // The table whose rows must hold a unique search key. Without one, the
+    // number of calls is one, or the length of the list that the statement
+    // passes to a table-valued function.
+    let table_that_needs_a_unique_key = match *tables_that_read_many_rows {
+        [] => None,
+        [table] => Some(&plan.table_references.joined_tables()[table])
+            .filter(|table| !is_table_valued_function(table)),
+        _ => return Ok(found),
     };
     for candidate in skip_candidates(plan, resolver) {
-        if candidate
-            .inner_plan
-            .where_clause
-            .iter()
-            .all(|term| term.consumed)
-            && search_key_is_unique_in_outer_table(
-                &candidate.inner_table.op,
-                plan,
-                outer_table,
-                resolver,
-            )?
+        if unused_terms_read_only_the_search_key(&candidate)
+            && match table_that_needs_a_unique_key {
+                Some(outer_table) => search_key_is_unique_in_outer_table(
+                    &candidate.inner_table.op,
+                    plan,
+                    outer_table,
+                    resolver,
+                )?,
+                None => matches!(
+                    candidate.inner_table.op,
+                    Operation::Search(Search::RowidEq { .. } | Search::Seek { .. })
+                ),
+            }
         {
             found.push(candidate.subquery_id);
         }
@@ -320,19 +338,75 @@ pub(super) fn subqueries_without_aggregate_rewrite(
 /// Return whether [subqueries_without_aggregate_rewrite] can return a subquery
 /// of `plan`, from the checks that do not need a planned query.
 pub(super) fn may_skip_aggregate_rewrites(plan: &SelectPlan, resolver: &Resolver<'_>) -> bool {
-    only_outer_table_of_one_run(plan).is_some() && !skip_candidates(plan, resolver).is_empty()
+    runs_one_time(plan) && !skip_candidates(plan, resolver).is_empty()
 }
 
-/// Return the only table of `plan` when it is a B-tree table and `plan` runs
-/// one time.
-fn only_outer_table_of_one_run(plan: &SelectPlan) -> Option<&JoinedTable> {
-    if plan.input_cardinality_hint.is_some_and(|runs| runs > 1.0) {
-        return None;
+fn is_table_valued_function(table: &JoinedTable) -> bool {
+    matches!(&table.table, Table::Virtual(virtual_table) if virtual_table.kind == VTabKind::TableValuedFunction)
+}
+
+fn runs_one_time(plan: &SelectPlan) -> bool {
+    plan.input_cardinality_hint.is_none_or(|runs| runs <= 1.0)
+}
+
+/// Return whether every inner `WHERE` term that the search of `candidate` does
+/// not use reads only columns that the search key holds.
+fn unused_terms_read_only_the_search_key(candidate: &SkipCandidate<'_>) -> bool {
+    let inner_table = candidate.inner_table;
+    let mut unused = candidate
+        .inner_plan
+        .where_clause
+        .iter()
+        .filter(|term| !term.consumed)
+        .peekable();
+    if unused.peek().is_none() {
+        return true;
     }
-    let [outer_table] = plan.table_references.joined_tables() else {
-        return None;
-    };
-    outer_table.btree().map(|_| outer_table)
+    // `None` is the rowid.
+    let mut key_columns: SmallVec<[Option<usize>; 2]> = SmallVec::new();
+    match &inner_table.op {
+        Operation::Search(Search::RowidEq { .. }) => key_columns.push(None),
+        Operation::Search(Search::Seek {
+            index: Some(index),
+            seek_def,
+        }) => key_columns.extend(
+            seek_def
+                .prefix
+                .iter()
+                .enumerate()
+                .zip(&index.columns)
+                .filter(|((position, constraint), _)| {
+                    !seek_def.is_in_key_component(*position)
+                        && matches!(constraint.eq, Some((ast::Operator::Equals, _, _)))
+                })
+                .map(|(_, column)| column.expr.is_none().then_some(column.pos_in_table)),
+        ),
+        _ => return false,
+    }
+    unused.all(|term| {
+        if expr_references_any_subquery(&term.expr) {
+            return false;
+        }
+        let mut only_key = true;
+        let walked = walk_expr(&term.expr, &mut |expr: &Expr| -> Result<WalkControl> {
+            match expr {
+                Expr::RowId { table, .. } if *table == inner_table.internal_id => {
+                    only_key &= key_columns.contains(&None);
+                }
+                Expr::Column {
+                    table,
+                    column,
+                    is_rowid_alias,
+                    ..
+                } if *table == inner_table.internal_id => {
+                    only_key &= key_columns.contains(&(!*is_rowid_alias).then_some(*column));
+                }
+                _ => {}
+            }
+            Ok(WalkControl::Continue)
+        });
+        walked.is_ok() && only_key
+    })
 }
 
 /// A correlated one-value subquery that has an aggregate, so that the
