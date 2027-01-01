@@ -263,7 +263,9 @@ fn calls_that_can_repeat_a_key_use_the_grouped_table() -> anyhow::Result<()> {
         "CREATE TABLE named(book INT, name TEXT, v INT)",
         "CREATE INDEX named_book_name ON named(book, (name || ''))",
         "CREATE TABLE left_rows(a INT, b INT)",
-        "CREATE TABLE right_rows(a INT, b INT)",
+        "CREATE TABLE right_rows(id INTEGER PRIMARY KEY, b INT)",
+        "CREATE TABLE paths(id INTEGER PRIMARY KEY, path TEXT UNIQUE)",
+        "INSERT INTO paths VALUES (1, '$')",
         "INSERT INTO books VALUES (1, 'ten'), (4, 'forty')",
         "INSERT INTO editions VALUES (1, 1, 'A', 1), (2, 1, 'b', 4), (3, 4, 'C', NULL),
              (4, 2, 'A', 1), (5, 4, 'd', 5)",
@@ -273,7 +275,7 @@ fn calls_that_can_repeat_a_key_use_the_grouped_table() -> anyhow::Result<()> {
         "INSERT INTO sales VALUES (1, 1), (1, 2), (4, 3), (5, 4), (NULL, 5)",
         "INSERT INTO named VALUES (1, 'a', 1), (1, 'b', 2), (4, 'a', 3)",
         "INSERT INTO left_rows VALUES (1, 1), (4, 2), (5, NULL)",
-        "INSERT INTO right_rows VALUES (1, 1), (4, 2), (4, 2)",
+        "INSERT INTO right_rows VALUES (1, 1), (4, 2), (5, 2)",
     ] {
         connection.execute(sql)?;
     }
@@ -312,14 +314,15 @@ fn calls_that_can_repeat_a_key_use_the_grouped_table() -> anyhow::Result<()> {
         ),
         // A hidden column of a function holds its argument, which all rows share.
         format!(
-            "SELECT e.id, {} FROM json_each('[4, 1]', '$') j CROSS JOIN editions e
-             ON e.id = j.root",
-            pair("shelves", "shelf", shelf_terms)
+            "SELECT p.id, {} FROM json_each('[4, 1]', '$') j CROSS JOIN paths p
+             ON p.id = 1 AND p.path = j.root",
+            pair("sales", "v", "x.book = p.id AND x.book IN (1, 4)")
         ),
         // The search is on a constant, and the outer column is only a filter.
+        // One grouped table serves the two equal subqueries.
         format!(
-            "SELECT e.id, {} {list} {lookups}",
-            pair("sales", "v", "x.book = 5 AND x.book = e.book")
+            "SELECT {one}, {one} FROM editions e WHERE e.id = 2",
+            one = "(SELECT max(x.v) FROM sales x WHERE x.book = 5 AND x.book = e.book)"
         ),
         // An unused term reads a column that is not in the search key.
         format!(
@@ -339,10 +342,11 @@ fn calls_that_can_repeat_a_key_use_the_grouped_table() -> anyhow::Result<()> {
                 "x.book = e.id AND x.name || '' = 'a' AND x.rowid <> 0"
             )
         ),
-        // A hash join reads a table outside the join order.
+        // Two tables read many rows: a row of `right_rows` comes back for each
+        // matching row of `left_rows`.
         format!(
             "SELECT p.a, {} FROM left_rows p JOIN right_rows q ON p.b = q.b",
-            pair("sales", "v", "x.book = q.a AND x.book IN (1, 4)")
+            pair("sales", "v", "x.book = q.id AND x.book IN (1, 4)")
         ),
     ];
     let sqlite = rusqlite::Connection::open(&database.path)?;
@@ -355,6 +359,9 @@ fn calls_that_can_repeat_a_key_use_the_grouped_table() -> anyhow::Result<()> {
         // The queries set no order.
         turso_rows.sort_by_key(|row| format!("{row:?}"));
         sqlite_rows.sort_by_key(|row| format!("{row:?}"));
+        assert_that!(sqlite_rows.len())
+            .named(&query)
+            .is_greater_than(0);
         assert_eq!(turso_rows, sqlite_rows, "{query}");
     }
     Ok(())

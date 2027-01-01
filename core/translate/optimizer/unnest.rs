@@ -288,10 +288,14 @@ pub(crate) fn rewrite_correlated_subqueries(
 ///     - All tables but one do, and that one is a table-valued function, such
 ///       as `json_each(?1)`. The search key holds a unique key of another table,
 ///       and a term makes a column of that table equal to a column of the
-///       function. One key then comes back only for rows of the function that
-///       hold the same value in that column, such as a value that a list
-///       repeats. In the worst case, a list that repeats one value reads the
-///       rows of one key once for each element.
+///       function. One key then comes back only for rows of the function whose
+///       values in that column the term takes as equal to one value. In the
+///       worst case, all rows of the function hold such values, and each row
+///       reads the rows of the same key. A list that repeats one value does
+///       this. So does a column that is the same for each element, such as
+///       `path` of `json_each` for a flat array. A function does not declare
+///       which of its columns differ between rows, and no statistics exist for
+///       its rows, so all visible columns count.
 ///
 /// A key that comes straight from a function has no such limit: 100,000 list
 /// elements of 4 values would read a quarter of the inner table 100,000 times.
@@ -535,7 +539,9 @@ fn is_column_of(expr: &Expr, table: TableInternalId) -> bool {
 /// column equal to a column of `function`.
 ///
 /// The other tables read one row for each row of `function`, so two calls then
-/// have the same `key` only when their rows of `function` hold the same value.
+/// have the same `key` only when their rows of `function` hold values that the
+/// term takes as equal to one value. Such values can differ: `'a'` and `'A'`
+/// are equal in NOCASE, and `4` and `'4'` are equal to an integer column.
 fn search_key_repeats_only_with_function_values(
     key: &[SearchKeyValue<'_>],
     plan: &SelectPlan,
