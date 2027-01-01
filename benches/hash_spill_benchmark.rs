@@ -543,10 +543,7 @@ fn run_count_distinct_with_bitmap(
         let key = turso_core::alloc::vec![Value::from_i64((row % unique_values) as i64)];
         let key_refs = [key[0].as_ref()];
         loop {
-            match hash_table
-                .insert_count_distinct(&key, &key_refs, None)
-                .unwrap()
-            {
+            match hash_table.insert_count_distinct(&key_refs, None).unwrap() {
                 IOResult::Done(send_now) => {
                     assert!(!send_now);
                     break;
