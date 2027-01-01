@@ -211,6 +211,19 @@ fn lookups_of_a_driving_table_keep_the_subquery() -> anyhow::Result<()> {
             "{select} FROM json_each('[4, 1, 4, 99]') j CROSS JOIN editions e ON e.id = j.value
              LEFT JOIN books b ON b.book = e.book"
         ),
+        format!(
+            "{select} FROM json_each('[4, 1, 99]') j CROSS JOIN editions e
+             LEFT JOIN books b ON b.book = e.book WHERE j.value = e.id"
+        ),
+        format!(
+            "{select} FROM json_each('[4, 1, 99]') j LEFT JOIN editions e ON e.id = j.value
+             LEFT JOIN books b ON b.book = e.book"
+        ),
+        // A list that repeats a value asks for its key again.
+        format!(
+            "{select} FROM json_each('[4, 4, 4, 1, 1]') j CROSS JOIN editions e ON e.id = j.value
+             LEFT JOIN books b ON b.book = e.book"
+        ),
     ];
     let sqlite = rusqlite::Connection::open(&database.path)?;
     for query in queries {
@@ -225,6 +238,161 @@ fn lookups_of_a_driving_table_keep_the_subquery() -> anyhow::Result<()> {
             "{query}"
         );
     }
+    Ok(())
+}
+
+/// Use the grouped table when the number of calls for one key has no limit from
+/// the tables, or the subquery does not search by such a key. Each query here is
+/// one that the cost estimate gives to the grouped table.
+#[test]
+fn calls_that_can_repeat_a_key_use_the_grouped_table() -> anyhow::Result<()> {
+    let database = TempDatabase::new_with_rusqlite(
+        "CREATE TABLE editions(
+             id INTEGER PRIMARY KEY, platform INT NOT NULL, product TEXT COLLATE NOCASE NOT NULL,
+             book INT, UNIQUE(platform, product))",
+    );
+    let connection = database.connect_limbo();
+    for sql in [
+        "CREATE TABLE books(book INTEGER PRIMARY KEY, title TEXT)",
+        "CREATE TABLE shelves(platform INT NOT NULL, product TEXT COLLATE NOCASE NOT NULL,
+             shelf TEXT, PRIMARY KEY(platform, product, shelf))",
+        "CREATE TABLE raw(cat, v INT)",
+        "CREATE INDEX raw_cat ON raw(cat)",
+        "CREATE TABLE sales(book INT, v INT)",
+        "CREATE INDEX sales_book ON sales(book)",
+        "CREATE TABLE named(book INT, name TEXT, v INT)",
+        "CREATE INDEX named_book_name ON named(book, (name || ''))",
+        "CREATE TABLE left_rows(a INT, b INT)",
+        "CREATE TABLE right_rows(a INT, b INT)",
+        "INSERT INTO books VALUES (1, 'ten'), (4, 'forty')",
+        "INSERT INTO editions VALUES (1, 1, 'A', 1), (2, 1, 'b', 4), (3, 4, 'C', NULL),
+             (4, 2, 'A', 1), (5, 4, 'd', 5)",
+        "INSERT INTO shelves VALUES (1, 'a', 'home'), (1, 'a', 'maniax'), (1, 'B', NULL),
+             (4, 'c', 'tora'), (2, 'A', 'home')",
+        "INSERT INTO raw VALUES (4, 1), (4, 2), (1, 3), ('4', 4)",
+        "INSERT INTO sales VALUES (1, 1), (1, 2), (4, 3), (5, 4), (NULL, 5)",
+        "INSERT INTO named VALUES (1, 'a', 1), (1, 'b', 2), (4, 'a', 3)",
+        "INSERT INTO left_rows VALUES (1, 1), (4, 2), (5, NULL)",
+        "INSERT INTO right_rows VALUES (1, 1), (4, 2), (4, 2)",
+    ] {
+        connection.execute(sql)?;
+    }
+
+    // Two subqueries with the same search.
+    let pair = |table: &str, column: &str, terms: &str| {
+        format!(
+            "(SELECT max(x.{column}) FROM {table} x WHERE {terms}),
+             (SELECT count(*) FROM {table} x WHERE {terms})"
+        )
+    };
+    let shelf_terms = "x.platform = e.platform AND x.product = e.product AND x.platform IN (1, 4)";
+    let list = "FROM json_each('[4, 1, 4, 99]') j";
+    let lookups = "CROSS JOIN editions e ON e.id = j.value LEFT JOIN books b ON b.book = e.book";
+    let queries = [
+        // The key comes straight from the function.
+        format!(
+            "SELECT j.value, {} {list}",
+            pair("raw", "v", "x.cat = j.value AND x.cat IN (1, 4)")
+        ),
+        // Many editions lead to one book.
+        format!(
+            "SELECT e.id, {} {list} {lookups}",
+            pair("sales", "v", "x.book = b.book AND x.book IN (1, 4)")
+        ),
+        // Every row of the list leads to the same edition.
+        format!(
+            "SELECT j.value, {} {list} CROSS JOIN editions e ON e.id = 1",
+            pair("shelves", "shelf", shelf_terms)
+        ),
+        // The term that reads the list is the ON term of another table.
+        format!(
+            "SELECT j.value, {} {list} CROSS JOIN editions e ON e.id = 1
+             LEFT JOIN books b ON b.book = e.book AND e.id = j.value",
+            pair("shelves", "shelf", shelf_terms)
+        ),
+        // A hidden column of a function holds its argument, which all rows share.
+        format!(
+            "SELECT e.id, {} FROM json_each('[4, 1]', '$') j CROSS JOIN editions e
+             ON e.id = j.root",
+            pair("shelves", "shelf", shelf_terms)
+        ),
+        // The search is on a constant, and the outer column is only a filter.
+        format!(
+            "SELECT e.id, {} {list} {lookups}",
+            pair("sales", "v", "x.book = 5 AND x.book = e.book")
+        ),
+        // An unused term reads a column that is not in the search key.
+        format!(
+            "SELECT e.id, {} FROM editions e WHERE e.id >= 1 AND e.id < 100",
+            pair(
+                "shelves",
+                "shelf",
+                "x.platform = e.platform AND x.product = e.product AND x.shelf <> 'home'"
+            )
+        ),
+        // An expression column of the search key is not the rowid.
+        format!(
+            "SELECT e.id, {} FROM editions e WHERE e.id >= 1 AND e.id < 100",
+            pair(
+                "named",
+                "v",
+                "x.book = e.id AND x.name || '' = 'a' AND x.rowid <> 0"
+            )
+        ),
+        // A hash join reads a table outside the join order.
+        format!(
+            "SELECT p.a, {} FROM left_rows p JOIN right_rows q ON p.b = q.b",
+            pair("sales", "v", "x.book = q.a AND x.book IN (1, 4)")
+        ),
+    ];
+    let sqlite = rusqlite::Connection::open(&database.path)?;
+    for query in queries {
+        assert_that!(explain(&connection, &query))
+            .named(format!("query plan of {query}"))
+            .has_step_containing("scalar_subquery");
+        let mut turso_rows = limbo_exec_rows(&connection, &query);
+        let mut sqlite_rows = sqlite_exec_rows(&sqlite, &query);
+        // The queries set no order.
+        turso_rows.sort_by_key(|row| format!("{row:?}"));
+        sqlite_rows.sort_by_key(|row| format!("{row:?}"));
+        assert_eq!(turso_rows, sqlite_rows, "{query}");
+    }
+    Ok(())
+}
+
+/// A one-table query that a custom index method reads has no table plan. Its
+/// subqueries stay correlated.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[test]
+fn index_method_read_keeps_the_subquery() -> anyhow::Result<()> {
+    let database = TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+        .build();
+    let connection = database.connect_limbo();
+    for sql in [
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE INDEX docs_fts ON docs USING fts(body)",
+        "CREATE TABLE notes(doc INT, v INT)",
+        "CREATE INDEX notes_doc ON notes(doc)",
+        "INSERT INTO docs VALUES (1, 'hello'), (2, 'other')",
+        "INSERT INTO notes VALUES (1, 5), (1, 7), (2, 9)",
+    ] {
+        connection.execute(sql)?;
+    }
+    let query = "SELECT d.id, (SELECT max(n.v) FROM notes n WHERE n.doc = d.id)
+                 FROM docs d WHERE fts_match(d.body, 'hello')";
+
+    assert_that!(explain(&connection, query))
+        .has_step_containing("INDEX METHOD")
+        .has_step_containing("CORRELATED")
+        .has_no_step_containing("scalar_subquery");
+    assert_eq!(
+        limbo_exec_rows(&connection, query),
+        vec![vec![
+            rusqlite::types::Value::Integer(1),
+            rusqlite::types::Value::Integer(7)
+        ]]
+    );
     Ok(())
 }
 

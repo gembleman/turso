@@ -1226,13 +1226,14 @@ fn optimize_correlated_select_plan(
         // The subqueries whose aggregate rewrites are skipped are known only
         // after `plan` is planned.
         let original_table_plan = find_select_plan_form(plan, resolver, cache, true, None)?;
-        let skip_aggregate_rewrites = match original_table_plan.as_deref() {
-            Some(table_plan) => match tables_that_read_many_rows(table_plan) {
-                Some(tables) => {
-                    unnest::subqueries_without_aggregate_rewrite(plan, &tables, resolver)?
-                }
-                None => SmallVec::new(),
-            },
+        let many_rows_tables = match original_table_plan.as_deref() {
+            Some(table_plan) => tables_that_read_many_rows(table_plan, &plan.table_references),
+            // There is no table plan when a custom index method reads the only
+            // table.
+            None => Some((0..plan.table_references.joined_tables().len()).collect()),
+        };
+        let skip_aggregate_rewrites = match many_rows_tables {
+            Some(tables) => unnest::subqueries_without_aggregate_rewrite(plan, &tables, resolver)?,
             None => SmallVec::new(),
         };
         let Some(rewritten) =
@@ -1289,7 +1290,10 @@ fn keep_cheaper_select_plan_form(
 /// time `table_plan` reads them. `None` when a hash join reads a table outside
 /// the join order.
 #[inline(never)]
-fn tables_that_read_many_rows(table_plan: &TableAccessPlan) -> Option<SmallVec<[usize; 2]>> {
+fn tables_that_read_many_rows(
+    table_plan: &TableAccessPlan,
+    table_references: &TableReferences,
+) -> Option<SmallVec<[usize; 2]>> {
     let mut many = SmallVec::new();
     for (table_idx, access_method_idx) in table_plan
         .join
@@ -1309,7 +1313,13 @@ fn tables_that_read_many_rows(table_plan: &TableAccessPlan) -> Option<SmallVec<[
             }
             _ => false,
         };
-        if !reads_one_row {
+        // The unmatched-row pass of a RIGHT or FULL JOIN reads its right
+        // table again, outside the chosen access method.
+        let has_unmatched_pass = table_references.joined_tables()[table_idx]
+            .join_info
+            .as_ref()
+            .is_some_and(JoinInfo::keeps_right_rows);
+        if !reads_one_row || has_unmatched_pass {
             many.push(table_idx);
         }
     }

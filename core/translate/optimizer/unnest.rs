@@ -134,6 +134,7 @@ use crate::translate::plan::Plan;
 use crate::function::AggFunc;
 use crate::schema::Table;
 use crate::sync::Arc;
+use crate::translate::collate::CollationSeq;
 use crate::translate::{
     emitter::Resolver,
     expr::{
@@ -243,7 +244,7 @@ pub(crate) fn rewrite_correlated_subqueries(
                 if skip_aggregate_rewrites.contains(&subquery_id) {
                     tracing::debug!(
                         ?subquery_id,
-                        "skip aggregate rewrites of a subquery that searches by a unique outer key"
+                        "skip aggregate rewrites: the correlated form reads no more rows of the key"
                     );
                 } else if let Some(rewrite) =
                     try_rewrite_single_value_aggregate(plan, subquery_index, resolver)?
@@ -273,19 +274,29 @@ pub(crate) fn rewrite_correlated_subqueries(
 /// - `plan` runs one time. Group-first builds its grouped table one time for
 ///   the statement, but the correlated form searches again on each run.
 /// - The plan of the subquery reads one table with an `=` search on the rowid
-///   or on an index. The search key contains outer columns, so each call reads
-///   only the inner rows of one key. An inner `WHERE` term that the search does
-///   not use reads only columns of that key, so group-first cannot use the term
-///   to read fewer rows of a key that the outer query asks for.
-/// - The number of calls has a limit that does not come from repeated keys.
-///   Either every table of the outer query reads at most one row for each row
-///   of the tables before it, or all tables but one do. That one table is a
-///   table-valued function, whose rows are a list that the statement passes
-///   (such as `json_each(?1)`), or those outer columns hold a unique key of it
-///   in the collation of the search. With a unique key, no two calls search
-///   for the same key, so all calls together read each inner row at most one
-///   time. With a list, the work grows with the length of the list, while
-///   group-first reads the whole inner table for each run of the statement.
+///   or on an index, and the search key takes values from the tables of `plan`.
+///   So each call reads only the inner rows of one key. An inner `WHERE` term
+///   that the search does not use reads only columns of that key. Group-first
+///   can use such a term to skip keys, but it usually cannot use the term to
+///   read fewer rows of one key (a comparison in another collation can).
+/// - The number of calls for one key has a limit. One of these is true:
+///     - Every table of `plan` reads at most one row for each row of the tables
+///       before it. Then there is at most one call.
+///     - All tables but one do, and that one is a B-tree table of which the
+///       search key holds a unique key. No two of its rows then give the same
+///       key, so all calls together read each inner row at most one time.
+///     - All tables but one do, and that one is a table-valued function, such
+///       as `json_each(?1)`. The search key holds a unique key of another table,
+///       and a term makes a column of that table equal to a column of the
+///       function. One key then comes back only for rows of the function that
+///       hold the same value in that column, such as a value that a list
+///       repeats. In the worst case, a list that repeats one value reads the
+///       rows of one key once for each element.
+///
+/// A key that comes straight from a function has no such limit: 100,000 list
+/// elements of 4 values would read a quarter of the inner table 100,000 times.
+/// The same is true for the key of a table that many rows of the function lead
+/// to, such as the one book of many editions.
 ///
 /// The correlated form can still cost more, because each call has a fixed
 /// cost. For 100,000 outer rows and a 100-row inner table, it ran 1.3 times as
@@ -305,30 +316,27 @@ pub(super) fn subqueries_without_aggregate_rewrite(
     if !runs_one_time(plan) {
         return Ok(found);
     }
-    // The table whose rows must hold a unique search key. Without one, the
-    // number of calls is one, or the length of the list that the statement
-    // passes to a table-valued function.
-    let table_that_needs_a_unique_key = match *tables_that_read_many_rows {
+    let only_table_with_many_rows = match *tables_that_read_many_rows {
         [] => None,
-        [table] => Some(&plan.table_references.joined_tables()[table])
-            .filter(|table| !is_table_valued_function(table)),
+        [table] => Some(&plan.table_references.joined_tables()[table]),
         _ => return Ok(found),
     };
     for candidate in skip_candidates(plan, resolver) {
-        if unused_terms_read_only_the_search_key(&candidate)
-            && match table_that_needs_a_unique_key {
-                Some(outer_table) => search_key_is_unique_in_outer_table(
-                    &candidate.inner_table.op,
-                    plan,
-                    outer_table,
-                    resolver,
-                )?,
-                None => matches!(
-                    candidate.inner_table.op,
-                    Operation::Search(Search::RowidEq { .. } | Search::Seek { .. })
-                ),
+        if !unused_terms_read_only_the_search_key(&candidate) {
+            continue;
+        }
+        let key = outer_equality_search_key(&candidate.inner_table.op, plan);
+        if key.is_empty() {
+            continue;
+        }
+        let calls_are_limited = match only_table_with_many_rows {
+            None => true,
+            Some(table) if is_table_valued_function(table) => {
+                search_key_repeats_only_with_function_values(&key, plan, table, resolver)?
             }
-        {
+            Some(table) => search_key_is_unique_in_outer_table(&key, plan, table, resolver)?,
+        };
+        if calls_are_limited {
             found.push(candidate.subquery_id);
         }
     }
@@ -379,7 +387,9 @@ fn unused_terms_read_only_the_search_key(candidate: &SkipCandidate<'_>) -> bool 
                     !seek_def.is_in_key_component(*position)
                         && matches!(constraint.eq, Some((ast::Operator::Equals, _, _)))
                 })
-                .map(|(_, column)| column.expr.is_none().then_some(column.pos_in_table)),
+                // An expression column has no position in the table.
+                .filter(|(_, column)| column.expr.is_none())
+                .map(|(_, column)| Some(column.pos_in_table)),
         ),
         _ => return false,
     }
@@ -390,14 +400,17 @@ fn unused_terms_read_only_the_search_key(candidate: &SkipCandidate<'_>) -> bool 
         let mut only_key = true;
         let walked = walk_expr(&term.expr, &mut |expr: &Expr| -> Result<WalkControl> {
             match expr {
-                Expr::RowId { table, .. } if *table == inner_table.internal_id => {
+                Expr::RowId {
+                    database: _database,
+                    table,
+                } if *table == inner_table.internal_id => {
                     only_key &= key_columns.contains(&None);
                 }
                 Expr::Column {
+                    database: _database,
                     table,
                     column,
                     is_rowid_alias,
-                    ..
                 } if *table == inner_table.internal_id => {
                     only_key &= key_columns.contains(&(!*is_rowid_alias).then_some(*column));
                 }
@@ -453,30 +466,26 @@ fn skip_candidates<'a>(
     candidates
 }
 
-/// Return whether an `=` search of the inner table uses outer columns that
-/// hold a unique key of `outer_table`.
+/// A value of a search key, with the collation of the index column that the
+/// search compares it with. A search by the rowid has no collation.
+type SearchKeyValue<'a> = (&'a Expr, Option<&'a CollationSeq>);
+
+/// Return the `=` values of the search of the inner table that read columns of
+/// the tables of `plan`.
 ///
 /// Only `=` qualifies. `IS` matches NULL, and a unique index can hold many NULL
-/// keys, so several calls could read the same inner rows. An outer column
-/// counts only when the search compares it in the collation of that column:
-/// a NOCASE search finds the same rows for the different BINARY keys 'a' and
-/// 'A'. A search by the inner rowid compares numbers, so only the outer rowid
-/// counts there.
-fn search_key_is_unique_in_outer_table(
-    inner_access: &Operation,
+/// keys, so several calls could read the same inner rows.
+fn outer_equality_search_key<'a>(
+    inner_access: &'a Operation,
     plan: &SelectPlan,
-    outer_table: &JoinedTable,
-    resolver: &Resolver<'_>,
-) -> Result<bool> {
-    // Each `=` value of the search, with the collation of the index column
-    // that the search compares it with. A search by the rowid has none.
-    let key: SmallVec<[(&Expr, Option<_>); 2]> = match inner_access {
+) -> SmallVec<[SearchKeyValue<'a>; 2]> {
+    let mut key: SmallVec<[SearchKeyValue<'a>; 2]> = match inner_access {
         Operation::Search(Search::RowidEq { cmp_expr }) => smallvec::smallvec![(cmp_expr, None)],
         Operation::Search(Search::Seek { index, seek_def }) => seek_def
             .prefix
             .iter()
             .enumerate()
-            // The values of an IN list do not come from the outer table.
+            // The values of an IN list do not come from the outer tables.
             .filter(|(position, _)| !seek_def.is_in_key_component(*position))
             .filter_map(|(position, constraint)| match &constraint.eq {
                 Some((ast::Operator::Equals, expr, _)) => {
@@ -493,11 +502,104 @@ fn search_key_is_unique_in_outer_table(
         | Operation::Scan(_)
         | Operation::IndexMethodQuery(_)
         | Operation::HashJoin(_)
-        | Operation::MultiIndexScan(_) => return Ok(false),
+        | Operation::MultiIndexScan(_) => SmallVec::new(),
     };
+    key.retain(|(expr, _)| {
+        plan.table_references
+            .joined_tables()
+            .iter()
+            .any(|table| expr_reads_table(expr, table.internal_id))
+    });
+    key
+}
+
+fn expr_reads_table(expr: &Expr, table: TableInternalId) -> bool {
+    let mut reads = false;
+    walk_expr(expr, &mut |expr: &Expr| -> Result<WalkControl> {
+        reads |= is_column_of(expr, table);
+        Ok(WalkControl::Continue)
+    })
+    .expect("walking an expression cannot fail");
+    reads
+}
+
+/// Return whether `expr` is a column or the rowid of `table`.
+fn is_column_of(expr: &Expr, table: TableInternalId) -> bool {
+    matches!(
+        expr,
+        Expr::Column { table: t, .. } | Expr::RowId { table: t, .. } if *t == table
+    )
+}
+
+/// Return whether `key` holds a unique key of a table of which a term makes a
+/// column equal to a column of `function`.
+///
+/// The other tables read one row for each row of `function`, so two calls then
+/// have the same `key` only when their rows of `function` hold the same value.
+fn search_key_repeats_only_with_function_values(
+    key: &[SearchKeyValue<'_>],
+    plan: &SelectPlan,
+    function: &JoinedTable,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
+    for table in plan.table_references.joined_tables() {
+        if table.internal_id != function.internal_id
+            && term_equates_with_function_column(plan, table.internal_id, function)
+            && search_key_is_unique_in_outer_table(key, plan, table, resolver)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Return whether each row of `table` that `plan` reads has a column that is
+/// equal to a column of `function`, because of a `WHERE` or `ON` term.
+fn term_equates_with_function_column(
+    plan: &SelectPlan,
+    table: TableInternalId,
+    function: &JoinedTable,
+) -> bool {
+    // A hidden column holds an argument of the function, which can be the same
+    // in all rows.
+    let is_result_column = |expr: &Expr| {
+        matches!(
+            expr,
+            Expr::Column { table, column, .. }
+                if *table == function.internal_id && !function.columns()[*column].hidden()
+        )
+    };
+    plan.where_clause.iter().any(|term| {
+        // The ON term of another outer join does not drop rows of `table`.
+        let filters_table = match term.origin {
+            WhereTermOrigin::Where | WhereTermOrigin::Join(JoinOrigin::Inner(_)) => true,
+            WhereTermOrigin::Join(JoinOrigin::Outer(right)) => right == table,
+            WhereTermOrigin::Join(JoinOrigin::Anti(_)) | WhereTermOrigin::TableFunction(_) => false,
+        };
+        let Expr::Binary(lhs, ast::Operator::Equals, rhs) = &term.expr else {
+            return false;
+        };
+        filters_table
+            && ((is_column_of(lhs, table) && is_result_column(rhs))
+                || (is_column_of(rhs, table) && is_result_column(lhs)))
+    })
+}
+
+/// Return whether `key` holds a unique key of `outer_table`.
+///
+/// An outer column counts only when the search compares it in the collation of
+/// that column: a NOCASE search finds the same rows for the different BINARY
+/// keys 'a' and 'A'. A search by the inner rowid compares numbers, so only the
+/// outer rowid counts there.
+fn search_key_is_unique_in_outer_table(
+    key: &[SearchKeyValue<'_>],
+    plan: &SelectPlan,
+    outer_table: &JoinedTable,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
     let ctx = super::ExprContext::new(Some(&plan.table_references), resolver);
     let mut outer_key = SmallVec::<[&Expr; 2]>::new();
-    for (expr, search_collation) in key {
+    for &(expr, search_collation) in key {
         let compares_like_the_outer_column = match search_collation {
             Some(collation) => ctx.expr_collation(expr)? == *collation,
             None => matches!(
