@@ -1,0 +1,13 @@
+sqlite-sqltests/snapshot_tests/distinct/ordered.sqltest::hash-join
+sqlite-sqltests/snapshot_tests/indexes/indexes.sqltest::join-with-covering-index-bytecode
+sqlite-sqltests/snapshot_tests/joins/joins.sqltest::hash-join-inner-basic
+sqlite-sqltests/snapshot_tests/joins/joins.sqltest::hash-join-left-outer
+sqlite-sqltests/snapshot_tests/joins/joins.sqltest::hash-join-left-outer-agg
+sqlite-sqltests/snapshot_tests/joins/joins.sqltest::hash-join-three-table
+sqlite-sqltests/snapshot_tests/joins/joins.sqltest::hash-join-with-aggregation
+sqlite-sqltests/snapshot_tests/joins/joins.sqltest::hash-join-with-order-by
+sqlite-sqltests/snapshot_tests/tpch/tpch.sqltest::q11-important-stock
+sqlite-sqltests/snapshot_tests/tpch/tpch.sqltest::q13-customer-distribution
+sqlite-sqltests/snapshot_tests/tpch/tpch.sqltest::q17-small-quantity-order
+sqlite-sqltests/snapshot_tests/tpch/tpch.sqltest::q20-potential-part-promotion
+sqlite-sqltests/snapshot_tests/tpch/tpch.sqltest::q5-local-supplier-volume

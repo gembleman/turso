@@ -1,0 +1,159 @@
+# Fork-only: runs the PostgreSQL, SQL and Rust suites on GitHub-hosted
+# runners, because the blacksmith runners exist only in tursodatabase.
+# The fork owner's turso-ci-push puts this commit on top of local/patched, adds
+# .github/fork-ci/ (snapshot check and known failures) and pushes ci/local-patched.
+# PostgreSQL jobs are informational: a failure there does not fail the run.
+name: Fork Linux full tests
+on:
+  push:
+    branches: ["ci/local-patched"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_DEBUG: "false"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  sqltest:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    continue-on-error: ${{ matrix.informational || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: PostgreSQL (tursopg)
+            informational: true
+            dir: postgres/conformance
+            build: build
+            run: make -C postgres/conformance run PREBUILT=1 && make -C postgres/conformance run-embedded PREBUILT=1
+          - name: SQLite (CLI)
+            dir: sqlite/conformance
+            build: build-tursodb build-runner
+            run: make -C sqlite/conformance run-cli CROSS_CHECK_BINARY=sqlite3 PREBUILT=1
+          - name: SQLite (CLI, MVCC)
+            dir: sqlite/conformance
+            build: build-tursodb build-runner
+            run: make -C sqlite/conformance run-cli MVCC=1 PREBUILT=1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-sqltest-${{ matrix.dir }}
+      - uses: "./.github/shared/install_sqlite"
+      - name: Build
+        run: make -C ${{ matrix.dir }} ${{ matrix.build }}
+      - name: Run
+        run: ${{ matrix.run }}
+
+  sqltest-rust:
+    name: SQLite (Rust, snapshots)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-sqltest-sqlite/conformance
+      - uses: "./.github/shared/install_sqlite"
+      - name: Build
+        run: make -C sqlite/conformance build-runner
+      - name: Run
+        working-directory: sqlite/conformance
+        run: ../../.github/fork-ci/check-snapshots.sh "$(cd ../.. && scripts/cargo-target-dir)/release/sqltest"
+
+  nextest:
+    name: Rust tests (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, rest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: "./.github/shared/setup-mold"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-nextest-${{ matrix.suite }}
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Build
+        if: matrix.suite == 'rest'
+        run: cargo build --locked --all-features
+      - name: Test
+        env:
+          LOCAL_SYNC_SERVER: "../../target/debug/tursodb"
+          NEXTEST_PROFILE: ci
+          SUITE: ${{ matrix.suite }}
+        run: |
+          if [ "$SUITE" = core ]; then
+            cargo nextest run -p turso_core -p core_tester --all-features --locked --no-fail-fast \
+              -E 'not binary(fuzz_tests) and not binary(pending_byte_tests)' --failure-output=final
+          else
+            mapfile -t postgres < <(cargo metadata --no-deps --format-version 1 | jq -r --arg root "$PWD" \
+              '.packages[] | select(.manifest_path | startswith($root + "/postgres/") or startswith($root + "/testing/sqltest-pg/")) | .name')
+            test "${#postgres[@]}" -gt 0
+            cargo nextest run --workspace --exclude memory-benchmark --exclude turso_core --exclude core_tester \
+              "${postgres[@]/#/--exclude=}" --all-features --locked --no-fail-fast --failure-output=final
+          fi
+
+  nextest-postgres:
+    name: PostgreSQL Rust tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: "./.github/shared/setup-mold"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-nextest-postgres
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - name: Test
+        env:
+          NEXTEST_PROFILE: ci
+        run: |
+          mapfile -t postgres < <(cargo metadata --no-deps --format-version 1 | jq -r --arg root "$PWD" \
+            '.packages[] | select(.manifest_path | startswith($root + "/postgres/") or startswith($root + "/testing/sqltest-pg/")) | .name')
+          test "${#postgres[@]}" -gt 0
+          cargo nextest run "${postgres[@]/#/--package=}" --all-features --locked --no-fail-fast --failure-output=final
+
+  fuzz:
+    name: Fuzz tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: "./.github/shared/setup-mold"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-fuzz
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - name: Test
+        env:
+          FUZZ_MULTIPLIER: "0.5"
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p core_tester
+          --test fuzz_tests --test pending_byte_tests --failure-output=final
