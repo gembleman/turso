@@ -8,6 +8,7 @@ use turso_ext::{ConstraintOp, ConstraintUsage, ResultCode};
 
 use crate::ast;
 use crate::{
+    alloc::TryClone,
     json::{
         convert_dbtype_to_jsonb, convert_ref_dbtype_into_jsonb, curry_convert_dbtype_into_jsonb,
         find_in_blob, json_path_text,
@@ -18,6 +19,7 @@ use crate::{
         Conv, InBlob, JsonCacheCell,
     },
     types::{AsValueRef, Text, TextSubtype},
+    vdbe::value::sqlite_text_prefix,
     vtab::{column_definition, InternalVirtualTable, InternalVirtualTableCursor},
     Connection, LimboError, Value, ValueRef,
 };
@@ -222,6 +224,10 @@ struct JsonEachCursor {
     /// calls of a statement usually have the same root path, which is then
     /// parsed once.
     root_path: Option<(String, JsonPath<'static>)>,
+    /// The value of the hidden `json` column: the document argument as a text,
+    /// or as a blob. The cursor converts the argument to `json`, which does not
+    /// keep it, so this is a copy. Its buffer is used again by the next filter.
+    json_argument: Value,
 }
 
 struct TraversalState {
@@ -243,6 +249,7 @@ impl JsonEachCursor {
             traversal_mode,
             pop_path_before_advance: false,
             root_path: None,
+            json_argument: Value::Null,
         }
     }
 
@@ -333,6 +340,7 @@ impl InternalVirtualTableCursor for JsonEachCursor {
                 None => convert_ref_dbtype_into_jsonb(document, Conv::Strict, &mut self.json)?,
             }
         }
+        self.keep_json_argument(document)?;
         // The path is parsed after the document, so that a bad document
         // gives its error first. The parsed path is for the search and for
         // the path of the cursor.
@@ -435,6 +443,8 @@ impl InternalVirtualTableCursor for JsonEachCursor {
             COL_PARENT => self.columns.parent(),
             COL_FULLKEY => self.columns.fullkey(&self.path_to_current_value.string),
             COL_PATH => self.columns.path(&self.path_to_current_value.string),
+            COL_JSON => self.json_argument.try_clone()?,
+            COL_ROOT => Value::build_text(self.root_text().to_owned()),
             _ => Value::Null,
         })
     }
@@ -461,6 +471,8 @@ impl InternalVirtualTableCursor for JsonEachCursor {
             COL_KEY => self.columns.key_name(self.path_to_current_value.key()),
             COL_FULLKEY => Some(Cow::Borrowed(self.columns.fullkey_text(path))),
             COL_PATH => Some(Cow::Borrowed(self.columns.path_text(path))),
+            COL_JSON => self.json_argument.to_text().map(Cow::Borrowed),
+            COL_ROOT => Some(Cow::Borrowed(self.root_text())),
             _ => None,
         };
         match text {
@@ -508,6 +520,30 @@ impl JsonEachCursor {
             curry_convert_dbtype_into_jsonb(Conv::Strict),
             |json| Ok(self.json.set_data(json.as_bytes())?),
         )
+    }
+
+    fn keep_json_argument(&mut self, document: ValueRef<'_>) -> Result<(), LimboError> {
+        match document {
+            ValueRef::Text(text) => {
+                set_text(&mut self.json_argument, sqlite_text_prefix(text.as_str()))
+            }
+            ValueRef::Blob(_) | ValueRef::Numeric(_) | ValueRef::Null => {
+                let argument = document.to_owned()?;
+                self.json_argument = match argument {
+                    Value::Numeric(_) => Value::build_text(argument.to_string()),
+                    argument => argument,
+                };
+                Ok(())
+            }
+        }
+    }
+
+    /// The value of the hidden `root` column.
+    fn root_text(&self) -> &str {
+        let Some((text, _)) = &self.root_path else {
+            unreachable!("a cursor with a row has a root path");
+        };
+        text
     }
 
     fn advance(&mut self) -> Result<bool, LimboError> {

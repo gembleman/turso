@@ -1,0 +1,64 @@
+@database :memory:
+
+# The hidden json and root columns of json_each and json_tree give the
+# arguments of the call. A text argument and a number give a text, and a blob
+# gives the blob. Without a PATH argument, root is '$'.
+
+test json-each-hidden-columns-of-a-document {
+    SELECT quote(json), quote(root), value FROM json_each(' [1, 2] ');
+}
+expect {
+    ' [1, 2] '|'$'|1
+    ' [1, 2] '|'$'|2
+}
+
+test json-tree-hidden-columns-with-a-path {
+    SELECT quote(json), quote(root) FROM json_tree('{"a":{"b":1}}', '$.a');
+}
+expect {
+    '{"a":{"b":1}}'|'$.a'
+    '{"a":{"b":1}}'|'$.a'
+}
+
+test json-each-hidden-columns-of-a-number {
+    SELECT typeof(json), quote(json) FROM json_each(4.50);
+}
+expect {
+    text|'4.5'
+}
+
+test json-each-hidden-column-of-a-blob {
+    SELECT quote(json), quote(root) FROM json_each(jsonb('[4]'));
+}
+expect {
+    X'2B1334'|'$'
+}
+
+test json-each-hidden-json-column-has-no-subtype {
+    SELECT json_array(json) FROM json_each(json('[1]'));
+}
+expect {
+    ["[1]"]
+}
+
+test json-each-hidden-columns-change-with-each-outer-row {
+    CREATE TABLE documents(document, path);
+    INSERT INTO documents VALUES ('[1,2]', '$'), ('{"b":3}', '$.b'), (jsonb('[4]'), '$'), ('5', '$');
+    SELECT quote(j.json), quote(j.root), j.value FROM documents d, json_each(d.document, d.path) j;
+}
+expect {
+    '[1,2]'|'$'|1
+    '[1,2]'|'$'|2
+    '{"b":3}'|'$.b'|3
+    X'2B1334'|'$'|4
+    '5'|'$'|5
+}
+
+test json-each-hidden-column-joins-a-table {
+    CREATE TABLE ids(id INTEGER PRIMARY KEY, path TEXT);
+    INSERT INTO ids VALUES (4, '$');
+    SELECT i.id, j.value FROM json_each('4') j, ids i WHERE i.id = j.json AND i.path = j.root;
+}
+expect {
+    4|4
+}

@@ -614,6 +614,8 @@ For object members, `key` is the decoded member name, including any JSON escapes
 | `fullkey` | TEXT | The full JSON path to this element |
 | `path` | TEXT | The JSON path to the parent of this element |
 
+The hidden columns `json` and `root` give the arguments. `SELECT *` does not include them. `json` is the document: a BLOB argument gives the BLOB, and other arguments give TEXT. `root` is the `path` argument, or `$` without one.
+
 ```sql
 SELECT key, value, type FROM json_each('[10, "hello", null]');
 -- 0 | 10    | integer
